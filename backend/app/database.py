@@ -70,6 +70,8 @@ def migrate_db(target_engine=None) -> None:
     dt_type = "TIMESTAMP WITH TIME ZONE" if eng.dialect.name == "postgresql" else "DATETIME"
     b_true = "true" if eng.dialect.name == "postgresql" else "1"
     b_false = "false" if eng.dialect.name == "postgresql" else "0"
+    json_type = "JSON" if eng.dialect.name == "postgresql" else "TEXT"
+    json_default = "'[\"A4\",\"A3\",\"Letter\",\"Legal\"]'::json" if eng.dialect.name == "postgresql" else "'[\"A4\",\"A3\",\"Letter\",\"Legal\"]'"
 
     column_migrations = {
         "admins": [
@@ -82,7 +84,7 @@ def migrate_db(target_engine=None) -> None:
             ("printer_message", "TEXT"),
             ("supports_color", f"BOOLEAN NOT NULL DEFAULT {b_true}"),
             ("supports_duplex", f"BOOLEAN NOT NULL DEFAULT {b_false}"),
-            ("supported_paper_sizes", "TEXT NOT NULL DEFAULT '[\"A4\",\"A3\",\"Letter\",\"Legal\"]'"),
+            ("supported_paper_sizes", f"{json_type} NOT NULL DEFAULT {json_default}"),
             ("max_copies", "INTEGER NOT NULL DEFAULT 50"),
         ],
         "print_jobs": [
@@ -108,6 +110,16 @@ def migrate_db(target_engine=None) -> None:
                 if col_name not in existing_cols:
                     logger.info("Migrating table '%s': adding column '%s'", table_name, col_name)
                     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+
+        # Repair PostgreSQL kiosks.supported_paper_sizes if an earlier migration created it as TEXT
+        if eng.dialect.name == "postgresql" and "kiosks" in existing_tables:
+            kiosk_cols = {c["name"]: c for c in inspector.get_columns("kiosks")}
+            sps_col = kiosk_cols.get("supported_paper_sizes")
+            if sps_col and "text" in str(sps_col.get("type", "")).lower():
+                logger.info("Converting PostgreSQL kiosks.supported_paper_sizes from TEXT to JSON")
+                conn.execute(text("ALTER TABLE kiosks ALTER COLUMN supported_paper_sizes DROP DEFAULT"))
+                conn.execute(text("ALTER TABLE kiosks ALTER COLUMN supported_paper_sizes TYPE JSON USING supported_paper_sizes::json"))
+                conn.execute(text("ALTER TABLE kiosks ALTER COLUMN supported_paper_sizes SET DEFAULT '[\"A4\",\"A3\",\"Letter\",\"Legal\"]'::json"))
 
 
 def init_db(target_engine=None) -> None:

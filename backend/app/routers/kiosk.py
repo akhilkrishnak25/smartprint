@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
@@ -35,6 +36,19 @@ def _request_origin(request: Request) -> str:
     return f"{proto}://{host}".rstrip("/")
 
 
+def _parse_paper_sizes(val) -> List[str]:
+    if isinstance(val, list) and val:
+        return [str(x) for x in val]
+    if isinstance(val, str) and val.strip():
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list) and parsed:
+                return [str(x) for x in parsed]
+        except Exception:
+            pass
+    return ["A4", "Letter", "Legal"]
+
+
 def get_live_printer_public(db: Session, kiosk_id: Optional[str] = None) -> tuple[PrinterStatusPublic, bool]:
     """Return `(printer_status, controller_online)` for the specified kiosk."""
     settings = get_settings()
@@ -63,7 +77,7 @@ def get_live_printer_public(db: Session, kiosk_id: Optional[str] = None) -> tupl
                 message=msg,
                 supports_color=kiosk.supports_color if kiosk else (cfg.supports_color if cfg else True),
                 supports_duplex=kiosk.supports_duplex if kiosk else (cfg.supports_duplex if cfg else False),
-                supported_paper_sizes=(kiosk.supported_paper_sizes if kiosk else None) or ["A4", "Letter", "Legal"],
+                supported_paper_sizes=_parse_paper_sizes(kiosk.supported_paper_sizes if kiosk else (cfg.supported_paper_sizes if cfg else None)),
                 max_copies=kiosk.max_copies if kiosk else (cfg.max_copies if cfg else 50),
             ),
             fresh,
@@ -92,7 +106,7 @@ def get_live_printer_public(db: Session, kiosk_id: Optional[str] = None) -> tupl
             message=info.message,
             supports_color=cfg.supports_color if cfg else info.supports_color,
             supports_duplex=cfg.supports_duplex if cfg else info.supports_duplex,
-            supported_paper_sizes=(cfg.supported_paper_sizes if cfg else info.supported_paper_sizes) or ["A4"],
+            supported_paper_sizes=_parse_paper_sizes(cfg.supported_paper_sizes if cfg else info.supported_paper_sizes),
             max_copies=cfg.max_copies if cfg else 50,
         ),
         True,
