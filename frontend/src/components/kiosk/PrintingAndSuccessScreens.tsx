@@ -109,8 +109,11 @@ export const PrintingProgressScreen: React.FC<PrintingProgressScreenProps> = ({
           es.close();
           onFailed(latest.failure_reason || 'Printer error.', latest);
         }
-      } catch {
-        // ignore transient network blip on mobile Wi-Fi
+      } catch (err: any) {
+        if (err?.status === 401 || err?.status === 404) {
+          window.clearInterval(fallbackPoll);
+          es.close();
+        }
       }
     }, 4500);
 

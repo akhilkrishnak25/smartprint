@@ -56,6 +56,15 @@ export const KioskFlow: React.FC = () => {
     void initFreshSession();
   }, [initFreshSession]);
 
+  // Auto-retry if initial load hit a brief server restart
+  useEffect(() => {
+    if (!loadError) return;
+    const retryTimer = window.setInterval(() => {
+      void initFreshSession();
+    }, 3000);
+    return () => window.clearInterval(retryTimer);
+  }, [loadError, initFreshSession]);
+
   useEffect(() => {
     if (screen !== 'welcome') return;
     const kioskParam = new URLSearchParams(window.location.search).get('kiosk') || undefined;
