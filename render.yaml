@@ -2,7 +2,7 @@ services:
   - type: web
     name: smartprint-kiosk
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /api/health
     envVars:
       - key: KIOSK_ENV
