@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import hmac
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.database import get_db
+from app.models import Kiosk, PrintJob, PrintQueueItem, PrinterSettings
+from app.services.audit_service import record_audit
+from app.services.cleanup_service import cleanup_job_files
+from app.services.document_processor import build_print_ready_pdf
+from app.services.job_state_machine import JobStatus, transition_job_status
+from app.services.queue_worker import job_event_bus
+from app.services.session_service import session_manager
+
+router = APIRouter(prefix="/api/agent", tags=["agent"])
+
+
+def require_agent_token(x_agent_token: Optional[str] = Header(default=None)) -> str:
+    settings = get_settings()
+    if not settings.agent_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="KIOSK_AGENT_TOKEN is not configured on this server.",
+        )
+    if not x_agent_token or not hmac.compare_digest(x_agent_token, settings.agent_token):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Kiosk PC agent token.")
+    return x_agent_token
+
+
+class AgentHeartbeatRequest(BaseModel):
+    kiosk_id: str = "KIOSK-01"
+    printer_name: str
+    status: str
+    is_available: bool
+    message: str
+    supports_color: bool = True
+    supports_duplex: bool = False
+    supported_paper_sizes: List[str] = ["A4", "Letter", "Legal"]
+    max_copies: int = 50
+
+
+class AgentJobStatusUpdate(BaseModel):
+    printer_status: str  # submitted | processing | completed | failed | status_unknown
+    os_spool_job_id: Optional[str] = None
+    failure_reason: Optional[str] = None
+
+
+@router.post("/heartbeat")
+def agent_heartbeat(
+    payload: AgentHeartbeatRequest,
+    _token: str = Depends(require_agent_token),
+    db: Session = Depends(get_db),
+):
+    now = datetime.now(timezone.utc)
+    kiosk = db.query(Kiosk).filter(Kiosk.id == payload.kiosk_id).first()
+    if not kiosk:
+        kiosk = Kiosk(id=payload.kiosk_id, name=f"Kiosk {payload.kiosk_id}")
+        db.add(kiosk)
+    kiosk.last_heartbeat_at = now
+
+    cfg = db.query(PrinterSettings).order_by(PrinterSettings.id.asc()).first()
+    if not cfg:
+        cfg = PrinterSettings(printer_name=payload.printer_name, backend_type="remote_agent")
+        db.add(cfg)
+
+    cfg.printer_name = payload.printer_name
+    cfg.supports_color = payload.supports_color
+    cfg.supports_duplex = payload.supports_duplex
+    cfg.supported_paper_sizes = payload.supported_paper_sizes
+    cfg.max_copies = payload.max_copies
+    cfg.last_status = payload.status if payload.is_available else (payload.status or "offline")
+    cfg.last_error = None if payload.is_available else payload.message
+    cfg.last_checked_at = now
+    db.commit()
+    return {"ok": True, "queue_paused": kiosk.queue_paused}
+
+
+@router.get("/next-job")
+def claim_next_job(
+    kiosk_id: str = Query(default="KIOSK-01"),
+    _token: str = Depends(require_agent_token),
+    db: Session = Depends(get_db),
+):
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kiosk_id).first()
+    if kiosk and kiosk.queue_paused:
+        return {"job": None}
+
+    active_printing = (
+        db.query(PrintQueueItem)
+        .filter(PrintQueueItem.kiosk_id == kiosk_id, PrintQueueItem.status == "printing")
+        .first()
+    )
+    if active_printing:
+        return {"job": None}
+
+    item = (
+        db.query(PrintQueueItem)
+        .filter(PrintQueueItem.kiosk_id == kiosk_id, PrintQueueItem.status == "waiting")
+        .order_by(PrintQueueItem.priority.desc(), PrintQueueItem.queued_at.asc(), PrintQueueItem.id.asc())
+        .first()
+    )
+    if not item or not item.print_job:
+        return {"job": None}
+
+    job = item.print_job
+    if job.payment_status != "paid":
+        item.status = "cancelled"
+        db.commit()
+        return {"job": None}
+
+    now = datetime.now(timezone.utc)
+    item.status = "printing"
+    item.attempts += 1
+    item.started_at = now
+    job.print_attempts += 1
+    job.printing_started_at = now
+    if job.status in (JobStatus.PAYMENT_SUCCESSFUL, JobStatus.FAILED):
+        transition_job_status(job, JobStatus.QUEUED)
+    transition_job_status(job, JobStatus.PRINTING)
+    db.commit()
+    job_event_bus.publish_threadsafe("job_printing", job.id)
+
+    return {
+        "job": {
+            "id": job.id,
+            "paper_size": job.paper_size,
+            "color_mode": job.color_mode,
+            "print_side": job.print_side,
+            "copies": job.copies,
+            "scaling": job.scaling,
+            "orientation": job.orientation,
+        }
+    }
+
+
+@router.get("/jobs/{job_id}/document")
+def download_job_print_ready_pdf(
+    job_id: str,
+    _token: str = Depends(require_agent_token),
+    db: Session = Depends(get_db),
+):
+    job = db.query(PrintJob).filter(PrintJob.id == job_id).first()
+    if not job or job.payment_status != "paid":
+        raise HTTPException(status_code=404, detail="Authorized print job not found.")
+
+    source_path = Path(job.adjusted_pdf_path if job.use_adjusted_version else job.working_pdf_path or "")
+    if not source_path.exists():
+        raise HTTPException(status_code=410, detail="Job document files unavailable.")
+
+    selected = [
+        (p.page_number, p.user_rotation_deg)
+        for p in sorted(job.pages, key=lambda x: x.display_order)
+        if p.is_selected
+    ]
+    session_dir = session_manager.get_session_dir(job.session_id)
+    print_ready_path = session_dir / "print_ready" / f"{job.id}_final.pdf"
+    print_ready_path.parent.mkdir(parents=True, exist_ok=True)
+    build_print_ready_pdf(
+        source_pdf_path=source_path,
+        output_pdf_path=print_ready_path,
+        selected_pages=selected,
+        paper_size=job.paper_size,
+        scaling=job.scaling,
+        orientation=job.orientation,
+        color_mode=job.color_mode,
+    )
+    job.print_ready_pdf_path = str(print_ready_path)
+    db.commit()
+    return FileResponse(path=str(print_ready_path), media_type="application/pdf")
+
+
+@router.post("/jobs/{job_id}/status")
+def report_agent_job_status(
+    job_id: str,
+    payload: AgentJobStatusUpdate,
+    _token: str = Depends(require_agent_token),
+    db: Session = Depends(get_db),
+):
+    job = db.query(PrintJob).filter(PrintJob.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+
+    item = db.query(PrintQueueItem).filter(PrintQueueItem.print_job_id == job_id).first()
+    job.printer_status = payload.printer_status
+    if payload.os_spool_job_id:
+        job.os_spool_job_id = payload.os_spool_job_id
+
+    if payload.printer_status == "completed":
+        if item:
+            item.status = "completed"
+            item.finished_at = datetime.now(timezone.utc)
+        transition_job_status(job, JobStatus.COMPLETED)
+        cleanup_job_files(db, job, reason="remote_agent_completed")
+    elif payload.printer_status == "failed":
+        if item:
+            item.status = "failed"
+            item.last_error = payload.failure_reason
+            item.finished_at = datetime.now(timezone.utc)
+        transition_job_status(job, JobStatus.FAILED, reason=payload.failure_reason or "Printer agent failure")
+    elif payload.printer_status == "status_unknown":
+        if item:
+            item.status = "completed"
+            item.finished_at = datetime.now(timezone.utc)
+
+    record_audit(
+        db,
+        actor_type="system",
+        actor_id="remote_pc_agent",
+        action="agent_job_status_reported",
+        resource_type="print_job",
+        resource_id=job_id,
+        details={"printer_status": payload.printer_status},
+    )
+    db.commit()
+    job_event_bus.publish_threadsafe("queue_update", job_id)
+    return {"ok": True, "job_status": job.status}

@@ -1,0 +1,14 @@
+# Python
+backend/.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime database, secrets & ephemeral customer files
+backend/.env
+backend/data/
+backend/storage/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/

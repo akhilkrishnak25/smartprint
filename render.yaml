@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: smartprint-kiosk
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: KIOSK_ENV
+        value: production
+      - key: KIOSK_SECRET_KEY
+        generateValue: true
+      - key: KIOSK_AGENT_TOKEN
+        generateValue: true
+      - key: KIOSK_PRINTER_BACKEND
+        value: remote_agent
+      - key: KIOSK_PAYMENT_MODE
+        value: test
+      - key: KIOSK_DATABASE_URL
+        sync: false
+      - key: KIOSK_BOOTSTRAP_ADMIN_USERNAME
+        sync: false
+      - key: KIOSK_BOOTSTRAP_ADMIN_EMAIL
+        sync: false
+      - key: KIOSK_BOOTSTRAP_ADMIN_PASSWORD
+        sync: false
