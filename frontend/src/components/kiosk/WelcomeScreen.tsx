@@ -1,23 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import {
-  AlertTriangle,
   CheckCircle2,
   FileText,
   Globe,
   HelpCircle,
   Printer,
   QrCode,
-  RefreshCw,
   ShieldCheck,
+  Signal,
   Smartphone,
   Usb,
-  Wifi,
   WifiOff,
 } from 'lucide-react';
-import { createQrSession, fetchPublicQueueSummary } from '../../api';
+import { fetchPublicQueueSummary } from '../../api';
 import { LANGUAGES, type LanguageCode, t } from '../../i18n';
-import type { KioskConfig, QrSessionInfo } from '../../types';
-import { Button, Card, Modal, SkeletonBlock, StatusBadge, ToastBanner } from '../ui/Primitives';
+import type { KioskConfig } from '../../types';
+import { Button, Card, Modal, StatusBadge, ToastBanner } from '../ui/Primitives';
 
 interface WelcomeScreenProps {
   config: KioskConfig;
@@ -33,55 +31,21 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onStartUsbMode,
 }) => {
   const [showHelp, setShowHelp] = useState(false);
-  const [qrInfo, setQrInfo] = useState<QrSessionInfo | null>(null);
-  const [qrLoading, setQrLoading] = useState(true);
-  const [qrSecondsLeft, setQrSecondsLeft] = useState(0);
   const [queueCount, setQueueCount] = useState(config.queue_length);
-
-  const loadQr = async () => {
-    setQrLoading(true);
-    try {
-      const data = await createQrSession();
-      setQrInfo(data);
-      setQrSecondsLeft(data.expires_in_seconds);
-    } catch {
-      // handled gracefully in UI
-    } finally {
-      setQrLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    void loadQr();
-  }, []);
-
-  // Auto-refresh QR countdown + live queue count
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setQrSecondsLeft((prev) => {
-        if (prev <= 1) {
-          void loadQr();
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   useEffect(() => {
     const qTimer = window.setInterval(async () => {
       try {
-        const q = await fetchPublicQueueSummary();
+        const q = await fetchPublicQueueSummary(config.kiosk_id);
         setQueueCount(q.waiting_count + (q.currently_printing_job_id ? 1 : 0));
       } catch {
         // ignore transient poll
       }
     }, 5000);
     return () => window.clearInterval(qTimer);
-  }, []);
+  }, [config.kiosk_id]);
 
-  const printerOnline = config.printer.is_available;
+  const printerOnline = config.printer.is_available && config.controller_online;
 
   return (
     <div className="mx-auto flex max-w-6xl flex-col gap-5 animate-fade-slide">
@@ -102,14 +66,17 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             )}
             <span>
               {t(lang, 'printerStatus')}:{' '}
-              <strong className="uppercase">{config.printer.status.replace('_', ' ')}</strong>
+              <strong className="uppercase">
+                {config.controller_online ? config.printer.status.replace('_', ' ') : 'CONTROLLER OFFLINE'}
+              </strong>
             </span>
           </div>
 
           <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700">
             <Printer className="h-3.5 w-3.5 text-blue-600" />
             <span>
-              Print Queue: <strong className="tabular-nums">{queueCount}</strong> active
+              Kiosk <strong>{config.kiosk_id}</strong> • Queue:{' '}
+              <strong className="tabular-nums">{queueCount}</strong> active
             </span>
             {config.queue_paused && <StatusBadge status="paused" label="Paused" dot={false} />}
           </div>
@@ -150,7 +117,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       {!printerOnline && (
         <ToastBanner
           type="error"
-          title="Printer Attention Needed"
+          title={config.controller_online ? 'Printer Attention Needed' : 'Kiosk Controller Offline'}
           message={config.printer.message}
         />
       )}
@@ -210,70 +177,54 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           </div>
         </Card>
 
-        {/* MODE 2: QR Code + Mobile Phone */}
+        {/* MODE 2: Permanent QR Code + Customer's Own 4G/5G Mobile Internet */}
         <Card padding="lg" className="flex flex-col justify-between border-slate-200 hover:border-indigo-300 transition">
           <div>
             <div className="flex items-center justify-between">
               <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-sm">
                 <Smartphone className="h-7 w-7" />
               </div>
-              <StatusBadge status="mobile" label="Mode 2 • Smartphone" dot={false} />
+              <StatusBadge status="mobile" label="Mode 2 • 4G / 5G Mobile" dot={false} />
             </div>
 
             <h2 className="mt-5 text-2xl font-extrabold text-slate-900">Scan QR to Print from Phone</h2>
             <p className="mt-2 text-sm leading-relaxed text-slate-600">
-              Upload, preview, pay, and track your print job privately on your phone—no touchscreen needed.
+              Use your phone&apos;s own 4G/5G mobile internet. Upload, preview, pay, and collect your printout—no Wi-Fi or app install needed.
             </p>
 
             <div className="mt-5 flex flex-col items-center gap-4 rounded-2xl border border-slate-200/80 bg-slate-50 p-4 sm:flex-row">
               <div className="flex h-40 w-40 shrink-0 items-center justify-center rounded-2xl border border-slate-200 bg-white p-2 shadow-2xs">
-                {qrLoading || !qrInfo ? (
-                  <SkeletonBlock className="h-36 w-36" />
-                ) : (
-                  <img
-                    src={`data:image/png;base64,${qrInfo.qr_image_base64}`}
-                    alt="Scan QR to open mobile print"
-                    className="h-36 w-36 object-contain"
-                  />
-                )}
+                <img
+                  src={`data:image/png;base64,${config.permanent_qr_image_base64}`}
+                  alt={`Permanent QR for Kiosk ${config.kiosk_id}`}
+                  className="h-36 w-36 object-contain"
+                />
               </div>
 
               <div className="flex-1 space-y-2 text-left">
                 <div className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-bold text-indigo-700">
-                  <Wifi className="h-3.5 w-3.5" />
-                  <span>Wi-Fi: {qrInfo?.wifi_network_name || config.wifi_network_name}</span>
+                  <Signal className="h-3.5 w-3.5" />
+                  <span>Works on Your 4G / 5G Mobile Data</span>
                 </div>
                 <p className="text-xs leading-relaxed text-slate-600">
-                  1. Connect phone to kiosk Wi-Fi.
+                  1. Scan this permanent QR code with your phone camera.
                   <br />
-                  2. Scan QR with your phone camera (no app install).
+                  2. Upload &amp; pay privately on your own mobile browser.
                   <br />
-                  3. Upload, pay & collect your printout.
+                  3. Track live queue &amp; collect from <strong>{config.kiosk_id}</strong>.
                 </p>
-                <div className="flex items-center justify-between pt-1 text-[11px] text-slate-500">
-                  <span className="inline-flex items-center gap-1">
-                    <QrCode className="h-3.5 w-3.5" />
-                    Refreshes in <strong className="tabular-nums">{qrSecondsLeft}s</strong>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void loadQr()}
-                    className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    New QR
-                  </button>
+                <div className="flex items-center gap-1.5 pt-1 text-[11px] text-slate-500">
+                  <QrCode className="h-3.5 w-3.5 text-indigo-600" />
+                  <span>Permanent Kiosk QR • {config.kiosk_location}</span>
                 </div>
               </div>
             </div>
           </div>
 
-          {qrInfo && (
-            <div className="mt-4 flex items-center justify-between rounded-xl bg-slate-100/80 px-3.5 py-2 text-[11px] text-slate-600">
-              <span className="truncate font-mono">{qrInfo.mobile_url}</span>
-              <span className="ml-2 shrink-0 font-semibold text-slate-500">Kiosk {config.kiosk_id}</span>
-            </div>
-          )}
+          <div className="mt-4 flex items-center justify-between rounded-xl bg-slate-100/80 px-3.5 py-2 text-[11px] text-slate-600">
+            <span className="truncate font-mono">{config.permanent_qr_url}</span>
+            <span className="ml-2 shrink-0 font-semibold text-slate-500">{config.kiosk_id}</span>
+          </div>
         </Card>
       </div>
 
@@ -315,7 +266,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           </div>
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Privacy & Content Safety
+              Privacy &amp; Content Safety
             </p>
             <p className="text-xs text-slate-600">
               Document text is never altered; temp files auto-delete after printing.
@@ -332,9 +283,9 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             <em>Start USB Printing</em>, choose your files, preview, pay, and safely eject your USB drive.
           </p>
           <p>
-            <strong>Mode 2 (QR Mobile Printing):</strong> Connect your smartphone to{' '}
-            <strong>{config.wifi_network_name}</strong>, scan the QR code, and complete upload, preview,
-            payment, and live queue tracking right on your phone.
+            <strong>Mode 2 (QR Mobile Printing):</strong> Scan the permanent kiosk QR code using your
+            smartphone camera on your own <strong>4G/5G mobile internet</strong> (no Wi-Fi login or app
+            installation required). Upload, pay, and track live queue status directly on your phone.
           </p>
           <p>
             <strong>Document Safety:</strong> Alignment tools only straighten/rotate geometry. Customer

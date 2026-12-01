@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import csv
 import io
+import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas as rl_canvas
@@ -26,8 +27,9 @@ from app.models import (
     RefundRecord,
     SystemSettings,
 )
+from app.routers.agent import hash_device_token
 from app.routers.documents import serialize_job
-from app.routers.kiosk import get_live_printer_public
+from app.routers.kiosk import _request_origin, get_live_printer_public
 from app.schemas import (
     AdminJobActionResponse,
     AdminLoginRequest,
@@ -35,10 +37,13 @@ from app.schemas import (
     AdminPasswordChangeRequest,
     AdminPriorityRequest,
     AdminRefundRequest,
+    KioskCreateRequest,
     PricingSettingsUpdate,
     PrinterSettingsUpdate,
     SystemSettingsUpdate,
 )
+from app.services.payment_service import generate_qr_base64
+from app.services.session_service import session_manager
 from app.services.audit_service import record_audit
 from app.services.auth_service import (
     create_access_token,
@@ -162,7 +167,7 @@ def get_dashboard_overview(
     kiosk = db.query(Kiosk).filter(Kiosk.id == settings.kiosk_id).first()
 
     pricing = get_pricing_settings(db)
-    printer = get_live_printer_public(db)
+    printer, controller_online = get_live_printer_public(db)
 
     return {
         "currency": pricing.currency,
@@ -181,22 +186,128 @@ def get_dashboard_overview(
         "total_printed_pages_today": total_pages_printed_today,
         "queue_length": queue_length,
         "queue_paused": kiosk.queue_paused if kiosk else False,
+        "controller_online": controller_online,
         "usb_jobs_count": usb_jobs_count,
         "mobile_jobs_count": mobile_jobs_count,
         "printer": printer,
     }
 
 
+@router.get("/kiosks")
+def list_kiosks(
+    request: Request,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    kiosks = db.query(Kiosk).order_by(Kiosk.id.asc()).all()
+    origin = _request_origin(request)
+    out = []
+    for k in kiosks:
+        printer, ctrl_online = get_live_printer_public(db, k.id)
+        qr_url = session_manager.build_permanent_qr_url(k.id, origin)
+        waiting = (
+            db.query(PrintQueueItem)
+            .filter(PrintQueueItem.kiosk_id == k.id, PrintQueueItem.status.in_(["waiting", "printing"]))
+            .count()
+        )
+        out.append(
+            {
+                "id": k.id,
+                "name": k.name,
+                "location": k.location,
+                "is_active": k.is_active,
+                "queue_paused": k.queue_paused,
+                "controller_online": ctrl_online,
+                "has_device_token": bool(k.device_token_hash),
+                "printer": printer,
+                "queue_length": waiting,
+                "last_heartbeat_at": k.last_heartbeat_at,
+                "permanent_qr_url": qr_url,
+                "permanent_qr_image_base64": generate_qr_base64(qr_url),
+            }
+        )
+    return out
+
+
+@router.post("/kiosks")
+def create_kiosk(
+    request: Request,
+    payload: KioskCreateRequest,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    existing = db.query(Kiosk).filter(Kiosk.id == payload.id).first()
+    if existing:
+        raise HTTPException(status_code=409, detail=f"Kiosk '{payload.id}' already exists.")
+
+    raw_device_token = f"kdev_{secrets.token_urlsafe(24)}"
+    k = Kiosk(
+        id=payload.id,
+        name=payload.name,
+        location=payload.location,
+        is_active=True,
+        queue_paused=False,
+        device_token_hash=hash_device_token(raw_device_token),
+    )
+    db.add(k)
+    record_audit(
+        db,
+        actor_type="admin",
+        actor_id=admin.username,
+        action="kiosk_registered",
+        resource_type="kiosk",
+        resource_id=k.id,
+        details={"name": k.name, "location": k.location},
+    )
+    db.commit()
+    qr_url = session_manager.build_permanent_qr_url(k.id, _request_origin(request))
+    return {
+        "id": k.id,
+        "name": k.name,
+        "location": k.location,
+        "device_token": raw_device_token,
+        "permanent_qr_url": qr_url,
+        "permanent_qr_image_base64": generate_qr_base64(qr_url),
+    }
+
+
+@router.post("/kiosks/{kiosk_id}/rotate-token")
+def rotate_kiosk_device_token(
+    kiosk_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kiosk_id).first()
+    if not kiosk:
+        raise HTTPException(status_code=404, detail="Kiosk not found.")
+    raw_token = f"kdev_{secrets.token_urlsafe(24)}"
+    kiosk.device_token_hash = hash_device_token(raw_token)
+    record_audit(
+        db,
+        actor_type="admin",
+        actor_id=admin.username,
+        action="kiosk_device_token_rotated",
+        resource_type="kiosk",
+        resource_id=kiosk.id,
+    )
+    db.commit()
+    return {"kiosk_id": kiosk.id, "device_token": raw_token}
+
+
 @router.get("/queue")
 def get_admin_queue(
     status_filter: Optional[str] = Query(default=None, alias="status"),
     source_mode: Optional[str] = Query(default=None),
+    kiosk_id: Optional[str] = Query(default=None),
     admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
     settings = get_settings()
-    kiosk = db.query(Kiosk).filter(Kiosk.id == settings.kiosk_id).first()
+    target_kiosk = kiosk_id or settings.kiosk_id
+    kiosk = db.query(Kiosk).filter(Kiosk.id == target_kiosk).first()
     query = db.query(PrintQueueItem)
+    if kiosk_id:
+        query = query.filter(PrintQueueItem.kiosk_id == kiosk_id)
     if status_filter:
         query = query.filter(PrintQueueItem.status == status_filter)
     if source_mode:
@@ -209,6 +320,7 @@ def get_admin_queue(
         rows.append(
             {
                 "queue_id": item.id,
+                "kiosk_id": item.kiosk_id,
                 "job_id": item.print_job_id,
                 "session_id": pj.session_id if pj else None,
                 "source_mode": item.source_mode,
@@ -232,26 +344,37 @@ def get_admin_queue(
 
 
 @router.post("/queue/pause")
-def pause_print_queue(admin: Admin = Depends(get_current_admin), db: Session = Depends(get_db)):
+def pause_print_queue(
+    kiosk_id: Optional[str] = Query(default=None),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
     settings = get_settings()
-    kiosk = db.query(Kiosk).filter(Kiosk.id == settings.kiosk_id).first()
+    kid = kiosk_id or settings.kiosk_id
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kid).first()
     if kiosk:
         kiosk.queue_paused = True
-        record_audit(db, actor_type="admin", actor_id=admin.username, action="print_queue_paused")
+        record_audit(db, actor_type="admin", actor_id=admin.username, action="print_queue_paused", resource_id=kid)
         db.commit()
-    return {"queue_paused": True}
+    return {"queue_paused": True, "kiosk_id": kid}
 
 
 @router.post("/queue/resume")
-def resume_print_queue(admin: Admin = Depends(get_current_admin), db: Session = Depends(get_db)):
+def resume_print_queue(
+    kiosk_id: Optional[str] = Query(default=None),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
     settings = get_settings()
-    kiosk = db.query(Kiosk).filter(Kiosk.id == settings.kiosk_id).first()
+    kid = kiosk_id or settings.kiosk_id
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kid).first()
     if kiosk:
         kiosk.queue_paused = False
-        record_audit(db, actor_type="admin", actor_id=admin.username, action="print_queue_resumed")
+        record_audit(db, actor_type="admin", actor_id=admin.username, action="print_queue_resumed", resource_id=kid)
         db.commit()
-    process_next_queue_item(db)
-    return {"queue_paused": False}
+    if settings.printer_backend.lower() != "remote_agent":
+        process_next_queue_item(db, kid)
+    return {"queue_paused": False, "kiosk_id": kid}
 
 
 @router.post("/jobs/{job_id}/priority")
@@ -426,6 +549,7 @@ def list_admin_jobs(
     q: Optional[str] = Query(default=None),
     status_filter: Optional[str] = Query(default=None, alias="status"),
     source_mode: Optional[str] = Query(default=None),
+    kiosk_id: Optional[str] = Query(default=None),
     date_from: Optional[str] = Query(default=None),
     date_to: Optional[str] = Query(default=None),
     limit: int = Query(default=100, le=500),
@@ -439,6 +563,8 @@ def list_admin_jobs(
         query = query.filter(PrintJob.status == status_filter)
     if source_mode:
         query = query.filter(PrintJob.source_mode == source_mode)
+    if kiosk_id:
+        query = query.filter(PrintJob.kiosk_id == kiosk_id)
     if date_from:
         dt_from = datetime.fromisoformat(date_from).replace(tzinfo=timezone.utc)
         query = query.filter(PrintJob.created_at >= dt_from)
@@ -489,7 +615,8 @@ def retry_failed_job(
         resource_id=job.id,
     )
     db.commit()
-    process_next_queue_item(db, job.kiosk_id)
+    if get_settings().printer_backend.lower() != "remote_agent":
+        process_next_queue_item(db, job.kiosk_id)
     db.refresh(job)
 
     if job.status == JobStatus.FAILED and job.failure_reason:

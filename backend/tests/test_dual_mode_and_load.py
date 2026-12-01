@@ -324,3 +324,102 @@ def test_postgres_url_normalization_and_remote_agent_workflow(client):
         os.environ["KIOSK_PRINTER_BACKEND"] = "virtual"
         os.environ.pop("KIOSK_AGENT_TOKEN", None)
         get_settings.cache_clear()
+
+
+def test_permanent_qr_multi_kiosk_isolation_and_connectivity_recovery(client):
+    import os
+    from app.config import get_settings
+
+    os.environ["KIOSK_PUBLIC_BASE_URL"] = "https://smartprint-cloud.example.com"
+    os.environ["KIOSK_PRINTER_BACKEND"] = "remote_agent"
+    get_settings.cache_clear()
+
+    try:
+        # 1. Permanent QR uses public HTTPS URL + kiosk ID (no local IP addresses!)
+        pqr = client.get("/api/kiosk/permanent-qr?kiosk_id=KIOSK-01").json()
+        assert pqr["qr_url"] == "https://smartprint-cloud.example.com/m?kiosk=KIOSK-01"
+        assert "192.168." not in pqr["qr_url"]
+        assert "10." not in pqr["qr_url"]
+
+        # 2. Admin registers KIOSK-02 with its own unique device credential
+        admin_tok = client.post(
+            "/api/admin/login",
+            json={"username": "testadmin", "password": "StrongTestPass!123"},
+        ).json()["access_token"]
+        admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+
+        k2 = client.post(
+            "/api/admin/kiosks",
+            headers=admin_hdr,
+            json={"id": "KIOSK-02", "name": "Library Terminal", "location": "Floor 2"},
+        )
+        assert k2.status_code == 200, k2.text
+        k2_token = k2.json()["device_token"]
+        assert k2.json()["permanent_qr_url"] == "https://smartprint-cloud.example.com/m?kiosk=KIOSK-02"
+
+        # 3. Payment succeeds while KIOSK-02 controller is OFFLINE -> preserved in queue!
+        cfg2 = client.get("/api/kiosk/config?kiosk_id=KIOSK-02").json()
+        assert cfg2["controller_online"] is False
+
+        mob2 = client.post("/api/kiosk/session", json={"source_mode": "mobile", "kiosk_id": "KIOSK-02"}).json()["session_id"]
+        mob2_hdr = {"X-Kiosk-Session": mob2}
+        job2 = client.post(
+            "/api/documents/upload",
+            headers=mob2_hdr,
+            files=[("files", ("mobile_4g.pdf", _pdf_bytes("4G Mobile Customer Job"), "application/pdf"))],
+        ).json()
+        assert job2["kiosk_id"] == "KIOSK-02"
+
+        client.post(
+            f"/api/jobs/{job2['id']}/settings",
+            headers=mob2_hdr,
+            json={"paper_size": "A4", "color_mode": "bw", "print_side": "single", "copies": 1, "scaling": "fit", "orientation": "auto", "page_selection_mode": "all"},
+        )
+        tx2 = client.post(f"/api/payments/jobs/{job2['id']}/initiate", headers=mob2_hdr, json={"method": "upi_qr"}).json()
+        client.post(f"/api/payments/transactions/{tx2['transaction_ref']}/test-action", headers=mob2_hdr, json={"outcome": "success"})
+
+        # KIOSK-01 credential MUST NOT access KIOSK-02
+        bad_claim = client.get("/api/agent/next-job?kiosk_id=KIOSK-02", headers={"X-Agent-Token": "wrong-token"})
+        assert bad_claim.status_code == 401
+
+        # 4. KIOSK-02 controller reconnects via outbound WS + heartbeat and claims job
+        k2_hdr = {"X-Agent-Token": k2_token, "X-Kiosk-ID": "KIOSK-02"}
+        with client.websocket_connect(f"/api/agent/ws?kiosk_id=KIOSK-02&token={k2_token}") as ws:
+            hello = ws.receive_json()
+            assert hello["event"] == "connected"
+            assert hello["kiosk_id"] == "KIOSK-02"
+
+        hb2 = client.post(
+            "/api/agent/heartbeat",
+            headers=k2_hdr,
+            json={"kiosk_id": "KIOSK-02", "printer_name": "Brother HL-L2350DW", "status": "online", "is_available": True, "message": "Ready"},
+        )
+        assert hb2.status_code == 200
+        assert client.get("/api/kiosk/config?kiosk_id=KIOSK-02").json()["controller_online"] is True
+
+        claim2 = client.get("/api/agent/next-job?kiosk_id=KIOSK-02", headers=k2_hdr).json()
+        assert claim2["job"]["id"] == job2["id"]
+
+        # Simulate transient download_failed -> job preserved as queued for retry without double-charging!
+        dl_fail = client.post(
+            f"/api/agent/jobs/{job2['id']}/status?kiosk_id=KIOSK-02",
+            headers=k2_hdr,
+            json={"printer_status": "download_failed", "failure_reason": "4G timeout"},
+        )
+        assert dl_fail.status_code == 200
+        assert dl_fail.json()["job_status"] == "queued"
+
+        # Re-claim & complete
+        claim_retry = client.get("/api/agent/next-job?kiosk_id=KIOSK-02", headers=k2_hdr).json()
+        assert claim_retry["job"]["id"] == job2["id"]
+        done2 = client.post(
+            f"/api/agent/jobs/{job2['id']}/status?kiosk_id=KIOSK-02",
+            headers=k2_hdr,
+            json={"printer_status": "completed", "os_spool_job_id": "99"},
+        )
+        assert done2.status_code == 200
+        assert done2.json()["job_status"] == "completed"
+    finally:
+        os.environ.pop("KIOSK_PUBLIC_BASE_URL", None)
+        os.environ["KIOSK_PRINTER_BACKEND"] = "virtual"
+        get_settings.cache_clear()

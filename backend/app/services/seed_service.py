@@ -33,7 +33,7 @@ def ensure_default_settings(db: Session) -> None:
                 kiosk_title=settings.app_name,
                 payment_mode=settings.payment_mode,
                 qr_token_ttl_seconds=settings.qr_token_ttl_seconds,
-                wifi_network_name=settings.wifi_network_name,
+                wifi_network_name="",
             )
         )
 

@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import hmac
-from datetime import datetime, timedelta, timezone
+import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models import Kiosk, PrintJob, PrintQueueItem, PrinterSettings
 from app.services.audit_service import record_audit
 from app.services.cleanup_service import cleanup_job_files
@@ -20,19 +23,48 @@ from app.services.job_state_machine import JobStatus, transition_job_status
 from app.services.queue_worker import job_event_bus
 from app.services.session_service import session_manager
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 
 
-def require_agent_token(x_agent_token: Optional[str] = Header(default=None)) -> str:
+def hash_device_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def verify_kiosk_credential(db: Session, kiosk_id: str, raw_token: Optional[str]) -> Kiosk:
+    """
+    Authenticate an outbound kiosk controller against either:
+    1. Its unique per-kiosk `Kiosk.device_token_hash`, OR
+    2. The global `KIOSK_AGENT_TOKEN` fallback (when per-kiosk token isn't set).
+    """
     settings = get_settings()
-    if not settings.agent_token:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="KIOSK_AGENT_TOKEN is not configured on this server.",
-        )
-    if not x_agent_token or not hmac.compare_digest(x_agent_token, settings.agent_token):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Kiosk PC agent token.")
-    return x_agent_token
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing kiosk device credential.")
+
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kiosk_id).first()
+    if not kiosk or not kiosk.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Kiosk '{kiosk_id}' is unknown or disabled.")
+
+    if kiosk.device_token_hash:
+        cand = hash_device_token(raw_token)
+        if hmac.compare_digest(cand, kiosk.device_token_hash):
+            return kiosk
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid device credential for this kiosk.")
+
+    if settings.agent_token and hmac.compare_digest(raw_token, settings.agent_token):
+        return kiosk
+
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or unconfigured kiosk agent credential.")
+
+
+def require_agent_kiosk(
+    kiosk_id: str = Query(default="KIOSK-01"),
+    x_kiosk_id: Optional[str] = Header(default=None),
+    x_agent_token: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+) -> Kiosk:
+    effective_kiosk_id = (x_kiosk_id or kiosk_id).strip()
+    return verify_kiosk_credential(db, effective_kiosk_id, x_agent_token)
 
 
 class AgentHeartbeatRequest(BaseModel):
@@ -48,7 +80,7 @@ class AgentHeartbeatRequest(BaseModel):
 
 
 class AgentJobStatusUpdate(BaseModel):
-    printer_status: str  # submitted | processing | completed | failed | status_unknown
+    printer_status: str  # submitted | processing | completed | failed | status_unknown | download_failed
     os_spool_job_id: Optional[str] = None
     failure_reason: Optional[str] = None
 
@@ -56,46 +88,51 @@ class AgentJobStatusUpdate(BaseModel):
 @router.post("/heartbeat")
 def agent_heartbeat(
     payload: AgentHeartbeatRequest,
-    _token: str = Depends(require_agent_token),
+    x_agent_token: Optional[str] = Header(default=None),
     db: Session = Depends(get_db),
 ):
+    kiosk = verify_kiosk_credential(db, payload.kiosk_id, x_agent_token)
     now = datetime.now(timezone.utc)
-    kiosk = db.query(Kiosk).filter(Kiosk.id == payload.kiosk_id).first()
-    if not kiosk:
-        kiosk = Kiosk(id=payload.kiosk_id, name=f"Kiosk {payload.kiosk_id}")
-        db.add(kiosk)
+
     kiosk.last_heartbeat_at = now
+    kiosk.printer_name = payload.printer_name
+    kiosk.printer_status = payload.status if payload.is_available else (payload.status or "offline")
+    kiosk.printer_message = payload.message
+    kiosk.supports_color = payload.supports_color
+    kiosk.supports_duplex = payload.supports_duplex
+    kiosk.supported_paper_sizes = payload.supported_paper_sizes
+    kiosk.max_copies = payload.max_copies
 
-    cfg = db.query(PrinterSettings).order_by(PrinterSettings.id.asc()).first()
-    if not cfg:
-        cfg = PrinterSettings(printer_name=payload.printer_name, backend_type="remote_agent")
-        db.add(cfg)
+    # Also update global PrinterSettings when primary kiosk checks in
+    if kiosk.id == get_settings().kiosk_id:
+        cfg = db.query(PrinterSettings).order_by(PrinterSettings.id.asc()).first()
+        if not cfg:
+            cfg = PrinterSettings(printer_name=payload.printer_name, backend_type="remote_agent")
+            db.add(cfg)
+        cfg.printer_name = payload.printer_name
+        cfg.supports_color = payload.supports_color
+        cfg.supports_duplex = payload.supports_duplex
+        cfg.supported_paper_sizes = payload.supported_paper_sizes
+        cfg.max_copies = payload.max_copies
+        cfg.last_status = kiosk.printer_status
+        cfg.last_error = None if payload.is_available else payload.message
+        cfg.last_checked_at = now
 
-    cfg.printer_name = payload.printer_name
-    cfg.supports_color = payload.supports_color
-    cfg.supports_duplex = payload.supports_duplex
-    cfg.supported_paper_sizes = payload.supported_paper_sizes
-    cfg.max_copies = payload.max_copies
-    cfg.last_status = payload.status if payload.is_available else (payload.status or "offline")
-    cfg.last_error = None if payload.is_available else payload.message
-    cfg.last_checked_at = now
     db.commit()
-    return {"ok": True, "queue_paused": kiosk.queue_paused}
+    return {"ok": True, "kiosk_id": kiosk.id, "queue_paused": kiosk.queue_paused}
 
 
 @router.get("/next-job")
 def claim_next_job(
-    kiosk_id: str = Query(default="KIOSK-01"),
-    _token: str = Depends(require_agent_token),
+    kiosk: Kiosk = Depends(require_agent_kiosk),
     db: Session = Depends(get_db),
 ):
-    kiosk = db.query(Kiosk).filter(Kiosk.id == kiosk_id).first()
-    if kiosk and kiosk.queue_paused:
+    if kiosk.queue_paused:
         return {"job": None}
 
     active_printing = (
         db.query(PrintQueueItem)
-        .filter(PrintQueueItem.kiosk_id == kiosk_id, PrintQueueItem.status == "printing")
+        .filter(PrintQueueItem.kiosk_id == kiosk.id, PrintQueueItem.status == "printing")
         .first()
     )
     if active_printing:
@@ -103,7 +140,7 @@ def claim_next_job(
 
     item = (
         db.query(PrintQueueItem)
-        .filter(PrintQueueItem.kiosk_id == kiosk_id, PrintQueueItem.status == "waiting")
+        .filter(PrintQueueItem.kiosk_id == kiosk.id, PrintQueueItem.status == "waiting")
         .order_by(PrintQueueItem.priority.desc(), PrintQueueItem.queued_at.asc(), PrintQueueItem.id.asc())
         .first()
     )
@@ -111,7 +148,7 @@ def claim_next_job(
         return {"job": None}
 
     job = item.print_job
-    if job.payment_status != "paid":
+    if job.payment_status != "paid" or job.kiosk_id != kiosk.id:
         item.status = "cancelled"
         db.commit()
         return {"job": None}
@@ -131,6 +168,7 @@ def claim_next_job(
     return {
         "job": {
             "id": job.id,
+            "kiosk_id": job.kiosk_id,
             "paper_size": job.paper_size,
             "color_mode": job.color_mode,
             "print_side": job.print_side,
@@ -144,12 +182,12 @@ def claim_next_job(
 @router.get("/jobs/{job_id}/document")
 def download_job_print_ready_pdf(
     job_id: str,
-    _token: str = Depends(require_agent_token),
+    kiosk: Kiosk = Depends(require_agent_kiosk),
     db: Session = Depends(get_db),
 ):
-    job = db.query(PrintJob).filter(PrintJob.id == job_id).first()
+    job = db.query(PrintJob).filter(PrintJob.id == job_id, PrintJob.kiosk_id == kiosk.id).first()
     if not job or job.payment_status != "paid":
-        raise HTTPException(status_code=404, detail="Authorized print job not found.")
+        raise HTTPException(status_code=404, detail="Authorized print job not found for this kiosk.")
 
     source_path = Path(job.adjusted_pdf_path if job.use_adjusted_version else job.working_pdf_path or "")
     if not source_path.exists():
@@ -181,15 +219,16 @@ def download_job_print_ready_pdf(
 def report_agent_job_status(
     job_id: str,
     payload: AgentJobStatusUpdate,
-    _token: str = Depends(require_agent_token),
+    kiosk: Kiosk = Depends(require_agent_kiosk),
     db: Session = Depends(get_db),
 ):
-    job = db.query(PrintJob).filter(PrintJob.id == job_id).first()
+    job = db.query(PrintJob).filter(PrintJob.id == job_id, PrintJob.kiosk_id == kiosk.id).first()
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found.")
+        raise HTTPException(status_code=404, detail="Job not found for this kiosk.")
 
     item = db.query(PrintQueueItem).filter(PrintQueueItem.print_job_id == job_id).first()
     job.printer_status = payload.printer_status
+    job.printer_name = kiosk.printer_name
     if payload.os_spool_job_id:
         job.os_spool_job_id = payload.os_spool_job_id
 
@@ -199,6 +238,13 @@ def report_agent_job_status(
             item.finished_at = datetime.now(timezone.utc)
         transition_job_status(job, JobStatus.COMPLETED)
         cleanup_job_files(db, job, reason="remote_agent_completed")
+    elif payload.printer_status == "download_failed":
+        # Preserve paid job safely in queue so controller or admin can retry cleanly without double charge
+        if item:
+            item.status = "waiting"
+            item.last_error = payload.failure_reason or "Transient download failure; re-queued."
+        job.status = JobStatus.QUEUED
+        job.failure_reason = payload.failure_reason or "Document download failed; awaiting retry."
     elif payload.printer_status == "failed":
         if item:
             item.status = "failed"
@@ -213,12 +259,52 @@ def report_agent_job_status(
     record_audit(
         db,
         actor_type="system",
-        actor_id="remote_pc_agent",
+        actor_id=f"controller:{kiosk.id}",
         action="agent_job_status_reported",
         resource_type="print_job",
         resource_id=job_id,
-        details={"printer_status": payload.printer_status},
+        details={"printer_status": payload.printer_status, "kiosk_id": kiosk.id},
     )
     db.commit()
     job_event_bus.publish_threadsafe("queue_update", job_id)
     return {"ok": True, "job_status": job.status}
+
+
+@router.websocket("/ws")
+async def kiosk_controller_websocket(
+    websocket: WebSocket,
+    kiosk_id: str = Query(default="KIOSK-01"),
+    token: Optional[str] = Query(default=None),
+):
+    """
+    Persistent outbound WebSocket channel maintained by the Kiosk PC / Raspberry Pi
+    behind NAT/4G without requiring any inbound public port on the kiosk device.
+    """
+    hdr_token = websocket.headers.get("x-agent-token") or token
+    db = SessionLocal()
+    try:
+        kiosk = verify_kiosk_credential(db, kiosk_id, hdr_token)
+        kiosk.last_heartbeat_at = datetime.now(timezone.utc)
+        db.commit()
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+    finally:
+        db.close()
+
+    await websocket.accept()
+    q = job_event_bus.subscribe()
+    try:
+        await websocket.send_json({"event": "connected", "kiosk_id": kiosk_id})
+        while True:
+            try:
+                evt = await asyncio.wait_for(q.get(), timeout=15.0)
+                await websocket.send_json(evt)
+            except asyncio.TimeoutError:
+                await websocket.send_json({"event": "ping", "kiosk_id": kiosk_id})
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.debug("Kiosk controller WS closed for %s: %s", kiosk_id, exc)
+    finally:
+        job_event_bus.unsubscribe(q)

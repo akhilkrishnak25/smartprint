@@ -1,111 +1,190 @@
 """
-Remote Windows/Linux Kiosk PC Print Agent.
+Outbound Kiosk Controller Agent (Windows PC or Raspberry Pi).
 
-Run this on the physical Kiosk PC connected to the physical printer when the
-FastAPI backend is hosted in the cloud (e.g., Render). It polls the cloud
-centralized print queue over HTTPS, downloads paid print-ready PDFs securely,
-prints via Windows Print Spooler / CUPS, and reports live printer & job status.
+Connects outbound over HTTPS + WebSockets to the hosted cloud FastAPI backend
+(no inbound port required on the kiosk device). Authenticates with a unique
+per-kiosk device credential, monitors the physical printer, downloads paid jobs
+with automatic retry, submits them to Windows Print Spooler / CUPS, and reports
+real printing status back to the cloud queue.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import logging
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 import requests
+import websockets
 
 from app.services.printer_service import get_printer_backend
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | pc_agent | %(message)s")
-logger = logging.getLogger("pc_agent")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | kiosk_controller | %(message)s")
+logger = logging.getLogger("kiosk_controller")
 
 
-def run_agent_loop(server_url: str, kiosk_id: str, agent_token: str, poll_seconds: float = 2.0) -> None:
-    base = server_url.rstrip("/")
-    headers = {"X-Agent-Token": agent_token}
+def _send_heartbeat(base: str, headers: dict, kiosk_id: str, backend):
+    p_info = backend.get_printer_status(None)
+    requests.post(
+        f"{base}/api/agent/heartbeat",
+        headers=headers,
+        json={
+            "kiosk_id": kiosk_id,
+            "printer_name": p_info.printer_name,
+            "status": p_info.status,
+            "is_available": p_info.is_available,
+            "message": p_info.message,
+            "supports_color": p_info.supports_color,
+            "supports_duplex": p_info.supports_duplex,
+            "supported_paper_sizes": p_info.supported_paper_sizes,
+            "max_copies": 50,
+        },
+        timeout=10,
+    )
+    return p_info
+
+
+def _download_with_retry(base: str, headers: dict, job_id: str, kiosk_id: str, max_retries: int = 3) -> Path:
+    last_err: Exception | None = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            res = requests.get(
+                f"{base}/api/agent/jobs/{job_id}/document",
+                headers=headers,
+                params={"kiosk_id": kiosk_id},
+                timeout=45,
+            )
+            res.raise_for_status()
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                tf.write(res.content)
+                return Path(tf.name)
+        except Exception as exc:
+            last_err = exc
+            logger.warning("Download attempt %d/%d failed for %s: %s", attempt, max_retries, job_id, exc)
+            time.sleep(attempt * 1.5)
+    raise RuntimeError(f"Document download failed after {max_retries} attempts: {last_err}")
+
+
+def _process_one_cycle(base: str, kiosk_id: str, agent_token: str) -> None:
+    headers = {"X-Agent-Token": agent_token, "X-Kiosk-ID": kiosk_id}
     backend = get_printer_backend()
 
-    logger.info("Starting Kiosk PC Print Agent for %s -> %s", kiosk_id, base)
+    p_info = _send_heartbeat(base, headers, kiosk_id, backend)
+    if not p_info.is_available:
+        return
+
+    claim = requests.get(
+        f"{base}/api/agent/next-job",
+        headers=headers,
+        params={"kiosk_id": kiosk_id},
+        timeout=10,
+    ).json()
+    job = claim.get("job")
+    if not job:
+        return
+
+    job_id = job["id"]
+    logger.info("[%s] Claimed authorized job %s from cloud queue.", kiosk_id, job_id)
+
+    tmp_pdf: Path | None = None
+    try:
+        tmp_pdf = _download_with_retry(base, headers, job_id, kiosk_id)
+    except Exception as dl_exc:
+        requests.post(
+            f"{base}/api/agent/jobs/{job_id}/status",
+            headers=headers,
+            params={"kiosk_id": kiosk_id},
+            json={"printer_status": "download_failed", "failure_reason": str(dl_exc)},
+            timeout=10,
+        )
+        return
+
+    try:
+        spool = backend.submit_pdf(
+            printer_name=p_info.printer_name,
+            pdf_path=tmp_pdf,
+            job_title=f"SmartPrint-{job_id}",
+            copies=job["copies"],
+            color_mode=job["color_mode"],
+            print_side=job["print_side"],
+            paper_size=job["paper_size"],
+        )
+        reported = "status_unknown" if spool.status == "unknown" else spool.status
+        requests.post(
+            f"{base}/api/agent/jobs/{job_id}/status",
+            headers=headers,
+            params={"kiosk_id": kiosk_id},
+            json={"printer_status": reported, "os_spool_job_id": spool.spool_job_id},
+            timeout=10,
+        )
+    except Exception as print_exc:
+        logger.exception("[%s] Printing job %s failed", kiosk_id, job_id)
+        requests.post(
+            f"{base}/api/agent/jobs/{job_id}/status",
+            headers=headers,
+            params={"kiosk_id": kiosk_id},
+            json={"printer_status": "failed", "failure_reason": str(print_exc)},
+            timeout=10,
+        )
+    finally:
+        if tmp_pdf:
+            tmp_pdf.unlink(missing_ok=True)
+
+
+async def _ws_listener(server_url: str, kiosk_id: str, agent_token: str, wake_event: threading.Event) -> None:
+    ws_base = server_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
+    ws_url = f"{ws_base}/api/agent/ws?kiosk_id={kiosk_id}"
     while True:
         try:
-            p_info = backend.get_printer_status(None)
-            requests.post(
-                f"{base}/api/agent/heartbeat",
-                headers=headers,
-                json={
-                    "kiosk_id": kiosk_id,
-                    "printer_name": p_info.printer_name,
-                    "status": p_info.status,
-                    "is_available": p_info.is_available,
-                    "message": p_info.message,
-                    "supports_color": p_info.supports_color,
-                    "supports_duplex": p_info.supports_duplex,
-                    "supported_paper_sizes": p_info.supported_paper_sizes,
-                    "max_copies": 50,
-                },
-                timeout=10,
-            )
-
-            if p_info.is_available:
-                claim = requests.get(
-                    f"{base}/api/agent/next-job",
-                    headers=headers,
-                    params={"kiosk_id": kiosk_id},
-                    timeout=10,
-                ).json()
-                job = claim.get("job")
-                if job:
-                    job_id = job["id"]
-                    logger.info("Claimed job %s from cloud queue.", job_id)
-                    doc_res = requests.get(f"{base}/api/agent/jobs/{job_id}/document", headers=headers, timeout=30)
-                    doc_res.raise_for_status()
-
-                    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-                        tf.write(doc_res.content)
-                        tmp_pdf = Path(tf.name)
-
+            async with websockets.connect(
+                ws_url,
+                additional_headers={"X-Agent-Token": agent_token},
+                ping_interval=20,
+                ping_timeout=20,
+            ) as ws:
+                logger.info("[%s] Outbound WebSocket connected to cloud queue.", kiosk_id)
+                wake_event.set()
+                async for raw in ws:
                     try:
-                        spool = backend.submit_pdf(
-                            printer_name=p_info.printer_name,
-                            pdf_path=tmp_pdf,
-                            job_title=f"SmartPrint-{job_id}",
-                            copies=job["copies"],
-                            color_mode=job["color_mode"],
-                            print_side=job["print_side"],
-                            paper_size=job["paper_size"],
-                        )
-                        requests.post(
-                            f"{base}/api/agent/jobs/{job_id}/status",
-                            headers=headers,
-                            json={
-                                "printer_status": "status_unknown" if spool.status == "unknown" else spool.status,
-                                "os_spool_job_id": spool.spool_job_id,
-                            },
-                            timeout=10,
-                        )
-                    except Exception as print_exc:
-                        logger.exception("Printing job %s failed", job_id)
-                        requests.post(
-                            f"{base}/api/agent/jobs/{job_id}/status",
-                            headers=headers,
-                            json={"printer_status": "failed", "failure_reason": str(print_exc)},
-                            timeout=10,
-                        )
-                    finally:
-                        tmp_pdf.unlink(missing_ok=True)
+                        msg = json.loads(raw)
+                        if msg.get("event") in {"queue_update", "connected"}:
+                            wake_event.set()
+                    except Exception:
+                        pass
         except Exception as exc:
-            logger.warning("Agent loop warning: %s", exc)
+            logger.warning("[%s] Outbound WebSocket reconnecting in 5s: %s", kiosk_id, exc)
+            await asyncio.sleep(5)
 
-        time.sleep(poll_seconds)
+
+def run_agent_loop(server_url: str, kiosk_id: str, agent_token: str, poll_seconds: float = 3.0) -> None:
+    base = server_url.rstrip("/")
+    wake_event = threading.Event()
+
+    def _run_ws():
+        asyncio.run(_ws_listener(base, kiosk_id, agent_token, wake_event))
+
+    ws_thread = threading.Thread(target=_run_ws, daemon=True)
+    ws_thread.start()
+
+    logger.info("Starting Kiosk Controller [%s] -> %s", kiosk_id, base)
+    while True:
+        try:
+            _process_one_cycle(base, kiosk_id, agent_token)
+        except Exception as exc:
+            logger.warning("[%s] Controller connectivity warning: %s", kiosk_id, exc)
+        wake_event.wait(timeout=poll_seconds)
+        wake_event.clear()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="SmartPrint Kiosk PC Printer Agent")
-    parser.add_argument("--server", required=True, help="Cloud backend URL (e.g. https://smartprint.onrender.com)")
+    parser = argparse.ArgumentParser(description="SmartPrint Outbound Kiosk Controller (PC / Raspberry Pi)")
+    parser.add_argument("--server", required=True, help="Cloud backend HTTPS URL (e.g. https://smartprint.onrender.com)")
     parser.add_argument("--kiosk-id", default="KIOSK-01")
-    parser.add_argument("--token", required=True, help="KIOSK_AGENT_TOKEN matching server env")
-    parser.add_argument("--poll", type=float, default=2.0)
+    parser.add_argument("--token", required=True, help="Unique kiosk device token or KIOSK_AGENT_TOKEN")
+    parser.add_argument("--poll", type=float, default=3.0)
     args = parser.parse_args()
     run_agent_loop(args.server, args.kiosk_id, args.token, args.poll)

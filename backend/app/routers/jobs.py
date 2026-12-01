@@ -74,7 +74,7 @@ def update_print_settings_and_quote(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Print settings are locked after payment.")
 
     pricing = get_pricing_settings(db)
-    printer = get_live_printer_public(db)
+    printer, _controller_online = get_live_printer_public(db, job.kiosk_id)
 
     if payload.paper_size not in printer.supported_paper_sizes:
         raise HTTPException(

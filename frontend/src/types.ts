@@ -17,8 +17,10 @@ export interface KioskConfig {
   default_language: string;
   session_timeout_seconds: number;
   qr_token_ttl_seconds: number;
-  wifi_network_name: string;
-  mobile_base_url: string;
+  public_base_url: string;
+  permanent_qr_url: string;
+  permanent_qr_image_base64: string;
+  controller_online: boolean;
   max_upload_size_mb: number;
   max_page_count: number;
   allowed_extensions: string[];
@@ -46,7 +48,6 @@ export interface QrSessionInfo {
   kiosk_id: string;
   mobile_url: string;
   qr_image_base64: string;
-  wifi_network_name: string;
   expires_in_seconds: number;
   expires_at: string;
 }

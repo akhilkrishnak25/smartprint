@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import socket
 from functools import lru_cache
 from pathlib import Path
 from typing import List
@@ -12,25 +11,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-
-
-def detect_lan_ip() -> str:
-    """Detect the local LAN IPv4 address for local Wi-Fi QR URL generation."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("10.255.255.255", 1))
-            ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
-    except Exception:
-        pass
-    try:
-        hostname_ip = socket.gethostbyname(socket.gethostname())
-        if hostname_ip and not hostname_ip.startswith("127."):
-            return hostname_ip
-    except Exception:
-        pass
-    return "127.0.0.1"
 
 
 class Settings(BaseSettings):
@@ -57,17 +37,17 @@ class Settings(BaseSettings):
     )
     storage_root: str = str(BASE_DIR / "storage")
 
-    # Local Wi-Fi / Mobile base URL (e.g. "http://192.168.1.50:8000"); auto-detected if empty
+    # Public cloud HTTPS URL for permanent kiosk QR codes (e.g. https://smartprint.onrender.com)
+    # Automatically uses Render's RENDER_EXTERNAL_URL when deployed. Never falls back to LAN IPs.
     public_base_url: str = ""
     server_port: int = 8000
-    wifi_network_name: str = "SmartPrint-Kiosk-WiFi"
 
     payment_mode: str = "test"  # "test" | "upi_gateway"
     merchant_upi_id: str = ""
     merchant_name: str = "SmartPrint Kiosk"
 
-    printer_backend: str = "auto"  # "auto" | "windows" | "cups" | "virtual"
-    usb_test_root: str = ""  # Optional local test path ONLY for automated tests
+    printer_backend: str = "auto"  # "auto" | "windows" | "cups" | "remote_agent" | "virtual"
+    usb_test_root: str = ""
 
     bootstrap_admin_username: str = ""
     bootstrap_admin_email: str = ""
@@ -98,13 +78,19 @@ class Settings(BaseSettings):
     def sessions_path(self) -> Path:
         return self.storage_path / "sessions"
 
-    def get_mobile_base_url(self) -> str:
+    def get_public_base_url(self, request_base_url: str = "") -> str:
+        """
+        Return the public HTTPS/origin URL for permanent QR codes.
+        Never embeds private LAN IP addresses.
+        """
         if self.public_base_url.strip():
             return self.public_base_url.strip().rstrip("/")
         render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
         if render_url:
             return render_url.rstrip("/")
-        return f"http://{detect_lan_ip()}:{self.server_port}"
+        if request_base_url:
+            return request_base_url.strip().rstrip("/")
+        return f"http://localhost:{self.server_port}"
 
 
 @lru_cache

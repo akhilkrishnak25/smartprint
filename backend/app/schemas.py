@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 
-# --- Kiosk Session, QR & Public Config ---
+# --- Kiosk Session, Permanent QR & Public Config ---
 
 class KioskConfigResponse(BaseModel):
     app_name: str
@@ -17,8 +17,10 @@ class KioskConfigResponse(BaseModel):
     default_language: str
     session_timeout_seconds: int
     qr_token_ttl_seconds: int
-    wifi_network_name: str
-    mobile_base_url: str
+    public_base_url: str
+    permanent_qr_url: str
+    permanent_qr_image_base64: str
+    controller_online: bool
     max_upload_size_mb: int
     max_page_count: int
     allowed_extensions: List[str]
@@ -46,12 +48,19 @@ class SessionCreateResponse(BaseModel):
     created_at: datetime
 
 
+class PermanentQrResponse(BaseModel):
+    kiosk_id: str
+    kiosk_name: str
+    kiosk_location: str
+    qr_url: str
+    qr_image_base64: str
+
+
 class QrSessionCreateResponse(BaseModel):
     qr_token: str
     kiosk_id: str
     mobile_url: str
     qr_image_base64: str
-    wifi_network_name: str
     expires_in_seconds: int
     expires_at: datetime
 
@@ -264,7 +273,7 @@ class ReceiptResponse(BaseModel):
     qr_image_base64: str
 
 
-# --- Admin Schemas ---
+# --- Admin & Multi-Kiosk Schemas ---
 
 class AdminLoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=64)
@@ -283,6 +292,12 @@ class AdminLoginResponse(BaseModel):
 class AdminPasswordChangeRequest(BaseModel):
     current_password: str = Field(min_length=1)
     new_password: str = Field(min_length=8, max_length=256)
+
+
+class KioskCreateRequest(BaseModel):
+    id: str = Field(min_length=2, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    name: str = Field(min_length=2, max_length=128)
+    location: str = Field(min_length=2, max_length=128)
 
 
 class PricingSettingsUpdate(BaseModel):
@@ -316,7 +331,6 @@ class SystemSettingsUpdate(BaseModel):
     default_language: Optional[str] = Field(default=None, min_length=2, max_length=16)
     session_timeout_seconds: Optional[int] = Field(default=None, ge=30, le=3600)
     qr_token_ttl_seconds: Optional[int] = Field(default=None, ge=60, le=1800)
-    wifi_network_name: Optional[str] = Field(default=None, min_length=1, max_length=128)
     file_retention_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
     abandoned_upload_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
     max_upload_size_mb: Optional[int] = Field(default=None, ge=1, le=200)

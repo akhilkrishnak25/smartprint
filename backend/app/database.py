@@ -68,10 +68,22 @@ def migrate_db(target_engine=None) -> None:
     inspector = inspect(eng)
     existing_tables = set(inspector.get_table_names())
     dt_type = "TIMESTAMP WITH TIME ZONE" if eng.dialect.name == "postgresql" else "DATETIME"
+    b_true = "true" if eng.dialect.name == "postgresql" else "1"
+    b_false = "false" if eng.dialect.name == "postgresql" else "0"
 
     column_migrations = {
         "admins": [
             ("role", "VARCHAR(32) NOT NULL DEFAULT 'superadmin'"),
+        ],
+        "kiosks": [
+            ("device_token_hash", "VARCHAR(128)"),
+            ("printer_name", "VARCHAR(255) NOT NULL DEFAULT 'Kiosk Printer'"),
+            ("printer_status", "VARCHAR(32) NOT NULL DEFAULT 'offline'"),
+            ("printer_message", "TEXT"),
+            ("supports_color", f"BOOLEAN NOT NULL DEFAULT {b_true}"),
+            ("supports_duplex", f"BOOLEAN NOT NULL DEFAULT {b_false}"),
+            ("supported_paper_sizes", "TEXT NOT NULL DEFAULT '[\"A4\",\"A3\",\"Letter\",\"Legal\"]'"),
+            ("max_copies", "INTEGER NOT NULL DEFAULT 50"),
         ],
         "print_jobs": [
             ("kiosk_id", "VARCHAR(32) NOT NULL DEFAULT 'KIOSK-01'"),
@@ -83,7 +95,7 @@ def migrate_db(target_engine=None) -> None:
         ],
         "system_settings": [
             ("qr_token_ttl_seconds", "INTEGER NOT NULL DEFAULT 300"),
-            ("wifi_network_name", "VARCHAR(128) NOT NULL DEFAULT 'SmartPrint-Kiosk-WiFi'"),
+            ("wifi_network_name", "VARCHAR(128) NOT NULL DEFAULT ''"),
         ],
     }
 

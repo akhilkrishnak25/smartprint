@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { History, Printer, QrCode, Smartphone } from 'lucide-react';
+import { History, QrCode, Signal, Smartphone } from 'lucide-react';
 import {
   createKioskSession,
   exchangeQrToken,
@@ -8,7 +8,7 @@ import {
   resetKioskSession,
 } from '../../api';
 import type { KioskConfig, KioskScreen, PriceQuote, PrintJob } from '../../types';
-import { Button, Card, Modal, StatusBadge } from '../ui/Primitives';
+import { Button, Card, Modal, StatusBadge, ToastBanner } from '../ui/Primitives';
 import { UploadScreen } from '../kiosk/UploadScreen';
 import { ProcessingScreen } from '../kiosk/ProcessingScreen';
 import { PreviewScreen } from '../kiosk/PreviewScreen';
@@ -28,6 +28,8 @@ const MOBILE_STEPS: Array<{ keys: KioskScreen[]; label: string }> = [
   { keys: ['printing', 'success'], label: 'Print' },
 ];
 
+const STORAGE_SESSION_KEY = 'smartprint_mobile_session';
+
 export const MobileApp: React.FC = () => {
   const [config, setConfig] = useState<KioskConfig | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -42,27 +44,49 @@ export const MobileApp: React.FC = () => {
 
   const bootstrapMobileSession = useCallback(async () => {
     try {
-      const cfg = await fetchKioskConfig();
-      setConfig(cfg);
-
       const params = new URLSearchParams(window.location.search);
       const qrToken = params.get('qr');
       const kioskId = params.get('kiosk') || undefined;
 
+      const cfg = await fetchKioskConfig(kioskId);
+      setConfig(cfg);
+
+      // Resume existing active mobile session for this kiosk after 4G/5G reconnect or page reload
+      const savedRaw = sessionStorage.getItem(STORAGE_SESSION_KEY);
+      if (savedRaw && !qrToken) {
+        try {
+          const saved = JSON.parse(savedRaw) as { session_id: string; kiosk_id: string };
+          if (saved.session_id && saved.kiosk_id === cfg.kiosk_id) {
+            const jobs = await listSessionJobs(saved.session_id);
+            setSessionId(saved.session_id);
+            if (jobs.length > 0) {
+              const latest = jobs[0];
+              setJob(latest);
+              if (['queued', 'printing', 'payment_successful'].includes(latest.status)) setScreen('printing');
+              else if (latest.status === 'completed') setScreen('success');
+            }
+            return;
+          }
+        } catch {
+          sessionStorage.removeItem(STORAGE_SESSION_KEY);
+        }
+      }
+
       if (qrToken) {
-        const sess = await exchangeQrToken(qrToken, kioskId);
+        const sess = await exchangeQrToken(qrToken, cfg.kiosk_id);
         setSessionId(sess.session_id);
+        sessionStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify({ session_id: sess.session_id, kiosk_id: sess.kiosk_id }));
         setQrError(null);
       } else {
-        // Direct /m visit without QR token -> create isolated mobile session
-        const sess = await createKioskSession('mobile');
+        const sess = await createKioskSession('mobile', cfg.kiosk_id);
         setSessionId(sess.session_id);
+        sessionStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify({ session_id: sess.session_id, kiosk_id: sess.kiosk_id }));
       }
     } catch (err) {
       setQrError(
         err instanceof Error
           ? err.message
-          : 'This QR code has expired or is invalid. Please scan the current QR code on the kiosk screen.',
+          : 'Unable to open kiosk session. Please scan the permanent QR code on the kiosk screen.',
       );
     }
   }, []);
@@ -86,11 +110,13 @@ export const MobileApp: React.FC = () => {
     if (sessionId) {
       await resetKioskSession(sessionId).catch(() => null);
     }
+    sessionStorage.removeItem(STORAGE_SESSION_KEY);
     setJob(null);
     setQuote(null);
     setScreen('upload');
-    const sess = await createKioskSession('mobile');
+    const sess = await createKioskSession('mobile', config?.kiosk_id);
     setSessionId(sess.session_id);
+    sessionStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify({ session_id: sess.session_id, kiosk_id: sess.kiosk_id }));
   };
 
   if (qrError) {
@@ -100,11 +126,9 @@ export const MobileApp: React.FC = () => {
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-rose-50 text-rose-600">
             <QrCode className="h-7 w-7" />
           </div>
-          <h1 className="text-lg font-extrabold text-slate-900">QR Session Expired</h1>
+          <h1 className="text-lg font-extrabold text-slate-900">Session Unavailable</h1>
           <p className="text-sm text-slate-600">{qrError}</p>
-          <p className="text-xs text-slate-500">
-            Point your smartphone camera at the kiosk display to scan a fresh QR code.
-          </p>
+          <Button onClick={() => void bootstrapMobileSession()}>Retry Connection</Button>
         </Card>
       </div>
     );
@@ -113,7 +137,7 @@ export const MobileApp: React.FC = () => {
   if (!config || !sessionId) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500">
-        Connecting to SmartPrint Mobile...
+        Connecting to SmartPrint Cloud...
       </div>
     );
   }
@@ -130,10 +154,10 @@ export const MobileApp: React.FC = () => {
             <div>
               <p className="text-sm font-extrabold text-slate-900 leading-tight">{config.kiosk_title}</p>
               <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
-                <span>{config.kiosk_id}</span>
+                <span className="font-bold text-slate-700">{config.kiosk_id}</span>
                 <span>•</span>
-                <span className={config.printer.is_available ? 'text-emerald-600 font-semibold' : 'text-rose-600 font-semibold'}>
-                  Printer {config.printer.status}
+                <span className={config.controller_online && config.printer.is_available ? 'text-emerald-600 font-semibold' : 'text-amber-600 font-semibold'}>
+                  {config.controller_online ? `Printer ${config.printer.status}` : 'Kiosk Offline'}
                 </span>
               </div>
             </div>
@@ -145,7 +169,6 @@ export const MobileApp: React.FC = () => {
           </Button>
         </div>
 
-        {/* Compact Mobile Step Progress */}
         <div className="mx-auto mt-2.5 flex max-w-3xl items-center justify-between gap-1">
           {MOBILE_STEPS.map((st, idx) => {
             const active = st.keys.includes(screen);
@@ -163,22 +186,31 @@ export const MobileApp: React.FC = () => {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-5">
+      <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-5 space-y-4">
+        {!config.controller_online && (
+          <ToastBanner
+            type="warning"
+            title={`Kiosk ${config.kiosk_id} Temporarily Offline`}
+            message="You can still upload, preview, and pay. Paid print jobs are safely held in the cloud queue until the kiosk reconnects."
+          />
+        )}
+
         {showWelcomeSheet && screen === 'upload' && (
-          <Card padding="md" className="mb-4 border-indigo-200 bg-indigo-50/50">
+          <Card padding="md" className="border-indigo-200 bg-indigo-50/50">
             <div className="flex items-start justify-between gap-3">
               <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <StatusBadge status="mobile" label="Private Mobile Session" dot={false} />
-                  <span className="text-xs font-semibold text-slate-500">
-                    From {config.currency_symbol}{config.starting_price_per_page}/page
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge status="mobile" label="4G / 5G Cloud Session" dot={false} />
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600">
+                    <Signal className="h-3.5 w-3.5 text-indigo-600" />
+                    Target: {config.kiosk_id} ({config.kiosk_location})
                   </span>
                 </div>
                 <h1 className="text-base font-extrabold text-slate-900">
-                  Print directly from your smartphone
+                  Print via your mobile internet
                 </h1>
                 <p className="text-xs text-slate-600">
-                  Upload your files, inspect alignment, pay on your phone, and track live queue status.
+                  From {config.currency_symbol}{config.starting_price_per_page}/page • Upload, preview alignment, pay securely, and collect at {config.kiosk_id}.
                 </p>
               </div>
               <button
@@ -261,6 +293,7 @@ export const MobileApp: React.FC = () => {
           <PrintingProgressScreen
             sessionId={sessionId}
             job={job}
+            controllerOnline={config.controller_online}
             onJobUpdated={setJob}
             onCompleted={(doneJob) => {
               setJob(doneJob);
@@ -313,7 +346,7 @@ export const MobileApp: React.FC = () => {
                 <div>
                   <p className="font-mono text-xs font-bold text-slate-900">{sj.id}</p>
                   <p className="text-xs text-slate-500">
-                    {sj.selected_pages_count}p × {sj.copies} • {sj.currency} {sj.total_cost}
+                    {sj.kiosk_id} • {sj.selected_pages_count}p × {sj.copies} • {sj.currency} {sj.total_cost}
                   </p>
                 </div>
                 <StatusBadge status={sj.status} />

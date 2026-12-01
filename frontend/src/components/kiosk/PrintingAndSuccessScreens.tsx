@@ -26,6 +26,7 @@ import { Button, Card, StatusBadge, ToastBanner } from '../ui/Primitives';
 interface PrintingProgressScreenProps {
   sessionId: string;
   job: PrintJob;
+  controllerOnline?: boolean;
   onJobUpdated: (job: PrintJob) => void;
   onCompleted: (job: PrintJob) => void;
   onFailed: (message: string, job: PrintJob) => void;
@@ -35,6 +36,7 @@ interface PrintingProgressScreenProps {
 export const PrintingProgressScreen: React.FC<PrintingProgressScreenProps> = ({
   sessionId,
   job,
+  controllerOnline = true,
   onJobUpdated,
   onCompleted,
   onFailed,
@@ -226,6 +228,14 @@ export const PrintingProgressScreen: React.FC<PrintingProgressScreenProps> = ({
             <XCircle className="h-4 w-4" />
             <span>{cancelling ? 'Cancelling...' : 'Cancel Job Before Printing'}</span>
           </Button>
+        )}
+
+        {!controllerOnline && status === 'queued' && (
+          <ToastBanner
+            type="warning"
+            title={`Waiting for Kiosk ${job.kiosk_id} Controller`}
+            message="Your payment is verified and your job is safely stored in the centralized queue. Printing will begin automatically as soon as the kiosk controller reconnects."
+          />
         )}
 
         {printerStatus === 'status_unknown' && (

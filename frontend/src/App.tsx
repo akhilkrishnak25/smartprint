@@ -40,7 +40,9 @@ export const KioskFlow: React.FC = () => {
 
   const initFreshSession = useCallback(async () => {
     try {
-      const [cfg, sess] = await Promise.all([fetchKioskConfig(), createKioskSession('usb')]);
+      const kioskParam = new URLSearchParams(window.location.search).get('kiosk') || undefined;
+      const cfg = await fetchKioskConfig(kioskParam);
+      const sess = await createKioskSession('usb', cfg.kiosk_id);
       setConfig(cfg);
       setLang((cfg.default_language as LanguageCode) || 'en');
       setSessionId(sess.session_id);
@@ -56,9 +58,10 @@ export const KioskFlow: React.FC = () => {
 
   useEffect(() => {
     if (screen !== 'welcome') return;
+    const kioskParam = new URLSearchParams(window.location.search).get('kiosk') || undefined;
     const timer = window.setInterval(async () => {
       try {
-        const cfg = await fetchKioskConfig();
+        const cfg = await fetchKioskConfig(kioskParam);
         setConfig(cfg);
       } catch {
         // ignore transient refresh failure
@@ -251,6 +254,7 @@ export const KioskFlow: React.FC = () => {
           <PrintingProgressScreen
             sessionId={sessionId}
             job={job}
+            controllerOnline={config.controller_online}
             onJobUpdated={setJob}
             onCompleted={(doneJob) => {
               setJob(doneJob);

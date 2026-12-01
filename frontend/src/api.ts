@@ -42,28 +42,33 @@ async function parseError(res: Response): Promise<never> {
   throw new ApiError(msg, res.status, code, filename);
 }
 
-export async function fetchKioskConfig(): Promise<KioskConfig> {
-  const res = await fetch('/api/kiosk/config');
+export async function fetchKioskConfig(kioskId?: string): Promise<KioskConfig> {
+  const q = kioskId ? `?kiosk_id=${encodeURIComponent(kioskId)}` : '';
+  const res = await fetch(`/api/kiosk/config${q}`);
   if (!res.ok) await parseError(res);
   return res.json();
 }
 
-export async function fetchPublicQueueSummary(): Promise<{
+export async function fetchPublicQueueSummary(kioskId?: string): Promise<{
   kiosk_id: string;
   queue_paused: boolean;
   waiting_count: number;
   currently_printing_job_id: string | null;
 }> {
-  const res = await fetch('/api/kiosk/queue-summary');
+  const q = kioskId ? `?kiosk_id=${encodeURIComponent(kioskId)}` : '';
+  const res = await fetch(`/api/kiosk/queue-summary${q}`);
   if (!res.ok) await parseError(res);
   return res.json();
 }
 
-export async function createKioskSession(sourceMode: 'usb' | 'mobile' = 'usb'): Promise<SessionInfo> {
+export async function createKioskSession(
+  sourceMode: 'usb' | 'mobile' = 'usb',
+  kioskId?: string,
+): Promise<SessionInfo> {
   const res = await fetch('/api/kiosk/session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source_mode: sourceMode }),
+    body: JSON.stringify({ source_mode: sourceMode, kiosk_id: kioskId }),
   });
   if (!res.ok) await parseError(res);
   return res.json();

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -11,6 +11,7 @@ from app.database import get_db
 from app.models import Kiosk, PrintJob, PrintQueueItem, PrinterSettings, SystemSettings
 from app.schemas import (
     KioskConfigResponse,
+    PermanentQrResponse,
     PrinterStatusPublic,
     QrSessionCreateResponse,
     QrSessionExchangeRequest,
@@ -28,32 +29,44 @@ from app.services.session_service import require_kiosk_session, session_manager
 router = APIRouter(prefix="/api/kiosk", tags=["kiosk"])
 
 
-def get_live_printer_public(db: Session) -> PrinterStatusPublic:
+def _request_origin(request: Request) -> str:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}".rstrip("/")
+
+
+def get_live_printer_public(db: Session, kiosk_id: Optional[str] = None) -> tuple[PrinterStatusPublic, bool]:
+    """Return `(printer_status, controller_online)` for the specified kiosk."""
     settings = get_settings()
+    kid = kiosk_id or settings.kiosk_id
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kid).first()
     cfg = db.query(PrinterSettings).order_by(PrinterSettings.id.asc()).first()
 
     if settings.printer_backend.lower() == "remote_agent":
         now = datetime.now(timezone.utc)
-        last_chk = cfg.last_checked_at if cfg else None
+        last_chk = kiosk.last_heartbeat_at if kiosk else None
         if last_chk and last_chk.tzinfo is None:
             last_chk = last_chk.replace(tzinfo=timezone.utc)
-        fresh = bool(last_chk and (now - last_chk).total_seconds() <= 30)
-        st = (cfg.last_status if (cfg and fresh) else "offline")
+        fresh = bool(last_chk and (now - last_chk).total_seconds() <= 35)
+        st = (kiosk.printer_status if (kiosk and fresh) else "offline")
         avail = fresh and st in ("online", "busy")
         msg = (
-            (cfg.last_error or ("Printer is ready via Kiosk PC Agent." if avail else "Printer unavailable."))
-            if fresh
-            else "Kiosk PC Print Agent is offline. Start pc_agent.py on the kiosk PC."
+            (kiosk.printer_message or ("Printer is ready." if avail else "Printer unavailable."))
+            if (fresh and kiosk)
+            else f"Kiosk controller '{kid}' is offline. Paid jobs are safely held in the cloud queue until it reconnects."
         )
-        return PrinterStatusPublic(
-            printer_name=cfg.printer_name if cfg else "Kiosk PC Printer",
-            is_available=avail,
-            status=st,
-            message=msg,
-            supports_color=cfg.supports_color if cfg else True,
-            supports_duplex=cfg.supports_duplex if cfg else False,
-            supported_paper_sizes=(cfg.supported_paper_sizes if cfg else None) or ["A4", "Letter", "Legal"],
-            max_copies=cfg.max_copies if cfg else 50,
+        return (
+            PrinterStatusPublic(
+                printer_name=kiosk.printer_name if kiosk else (cfg.printer_name if cfg else "Kiosk Printer"),
+                is_available=avail,
+                status=st,
+                message=msg,
+                supports_color=kiosk.supports_color if kiosk else (cfg.supports_color if cfg else True),
+                supports_duplex=kiosk.supports_duplex if kiosk else (cfg.supports_duplex if cfg else False),
+                supported_paper_sizes=(kiosk.supported_paper_sizes if kiosk else None) or ["A4", "Letter", "Legal"],
+                max_copies=kiosk.max_copies if kiosk else (cfg.max_copies if cfg else 50),
+            ),
+            fresh,
         )
 
     backend = get_printer_backend()
@@ -64,50 +77,73 @@ def get_live_printer_public(db: Session) -> PrinterStatusPublic:
         cfg.last_status = info.status
         cfg.last_error = None if info.is_available else info.message
         cfg.last_checked_at = datetime.now(timezone.utc)
-        db.commit()
+    if kiosk:
+        kiosk.printer_name = info.printer_name
+        kiosk.printer_status = info.status
+        kiosk.printer_message = info.message
+        kiosk.last_heartbeat_at = datetime.now(timezone.utc)
+    db.commit()
 
-    return PrinterStatusPublic(
-        printer_name=info.printer_name,
-        is_available=info.is_available,
-        status=info.status,
-        message=info.message,
-        supports_color=cfg.supports_color if cfg else info.supports_color,
-        supports_duplex=cfg.supports_duplex if cfg else info.supports_duplex,
-        supported_paper_sizes=(cfg.supported_paper_sizes if cfg else info.supported_paper_sizes) or ["A4"],
-        max_copies=cfg.max_copies if cfg else 50,
+    return (
+        PrinterStatusPublic(
+            printer_name=info.printer_name,
+            is_available=info.is_available,
+            status=info.status,
+            message=info.message,
+            supports_color=cfg.supports_color if cfg else info.supports_color,
+            supports_duplex=cfg.supports_duplex if cfg else info.supports_duplex,
+            supported_paper_sizes=(cfg.supported_paper_sizes if cfg else info.supported_paper_sizes) or ["A4"],
+            max_copies=cfg.max_copies if cfg else 50,
+        ),
+        True,
     )
 
 
 @router.get("/config", response_model=KioskConfigResponse)
-def get_kiosk_config(db: Session = Depends(get_db)):
+def get_kiosk_config(
+    request: Request,
+    kiosk_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
     settings = get_settings()
+    kid = (kiosk_id or settings.kiosk_id).strip()
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kid).first()
+    if not kiosk:
+        raise HTTPException(status_code=404, detail=f"Kiosk '{kid}' not found.")
+
     sys_cfg = db.query(SystemSettings).first()
-    kiosk = db.query(Kiosk).filter(Kiosk.id == settings.kiosk_id).first()
     pricing = get_pricing_settings(db)
-    printer = get_live_printer_public(db)
+    printer, controller_online = get_live_printer_public(db, kid)
 
     queue_len = (
         db.query(PrintQueueItem)
-        .filter(PrintQueueItem.kiosk_id == settings.kiosk_id, PrintQueueItem.status.in_(["waiting", "printing"]))
+        .filter(PrintQueueItem.kiosk_id == kid, PrintQueueItem.status.in_(["waiting", "printing"]))
         .count()
     )
     starting_price = min(pricing.bw_price_per_page, pricing.color_price_per_page)
 
+    req_origin = _request_origin(request)
+    public_base = settings.get_public_base_url(req_origin)
+    perm_url = session_manager.build_permanent_qr_url(kid, req_origin)
+    perm_qr_b64 = generate_qr_base64(perm_url)
+
     return KioskConfigResponse(
         app_name=settings.app_name,
-        kiosk_id=settings.kiosk_id,
-        kiosk_location=kiosk.location if kiosk else settings.kiosk_location,
+        kiosk_id=kid,
+        kiosk_location=kiosk.location,
         kiosk_title=sys_cfg.kiosk_title if sys_cfg else settings.app_name,
         default_language=sys_cfg.default_language if sys_cfg else "en",
         session_timeout_seconds=sys_cfg.session_timeout_seconds if sys_cfg else 180,
         qr_token_ttl_seconds=sys_cfg.qr_token_ttl_seconds if sys_cfg else settings.qr_token_ttl_seconds,
-        wifi_network_name=sys_cfg.wifi_network_name if sys_cfg else settings.wifi_network_name,
-        mobile_base_url=settings.get_mobile_base_url(),
+        public_base_url=public_base,
+        permanent_qr_url=perm_url,
+        permanent_qr_image_base64=perm_qr_b64,
+        controller_online=controller_online,
         max_upload_size_mb=sys_cfg.max_upload_size_mb if sys_cfg else pricing.max_upload_size_mb,
         max_page_count=sys_cfg.max_page_count if sys_cfg else pricing.max_page_count,
         allowed_extensions=sys_cfg.allowed_extensions if sys_cfg else ["pdf", "jpg", "jpeg", "png", "docx", "pptx"],
         maintenance_mode=sys_cfg.maintenance_mode if sys_cfg else False,
-        queue_paused=kiosk.queue_paused if kiosk else False,
+        queue_paused=kiosk.queue_paused,
         payment_mode=sys_cfg.payment_mode if sys_cfg else settings.payment_mode,
         currency=pricing.currency,
         currency_symbol=pricing.currency_symbol,
@@ -118,27 +154,51 @@ def get_kiosk_config(db: Session = Depends(get_db)):
     )
 
 
+@router.get("/permanent-qr", response_model=PermanentQrResponse)
+def get_permanent_kiosk_qr(
+    request: Request,
+    kiosk_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    settings = get_settings()
+    kid = (kiosk_id or settings.kiosk_id).strip()
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kid).first()
+    if not kiosk:
+        raise HTTPException(status_code=404, detail=f"Kiosk '{kid}' not found.")
+
+    qr_url = session_manager.build_permanent_qr_url(kid, _request_origin(request))
+    return PermanentQrResponse(
+        kiosk_id=kiosk.id,
+        kiosk_name=kiosk.name,
+        kiosk_location=kiosk.location,
+        qr_url=qr_url,
+        qr_image_base64=generate_qr_base64(qr_url),
+    )
+
+
 @router.get("/printer/status", response_model=PrinterStatusPublic)
-def get_printer_status(db: Session = Depends(get_db)):
-    return get_live_printer_public(db)
+def get_printer_status(kiosk_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)):
+    printer, _ = get_live_printer_public(db, kiosk_id)
+    return printer
 
 
 @router.get("/queue-summary")
-def get_public_queue_summary(db: Session = Depends(get_db)):
+def get_public_queue_summary(kiosk_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)):
     settings = get_settings()
-    kiosk = db.query(Kiosk).filter(Kiosk.id == settings.kiosk_id).first()
+    kid = (kiosk_id or settings.kiosk_id).strip()
+    kiosk = db.query(Kiosk).filter(Kiosk.id == kid).first()
     waiting = (
         db.query(PrintQueueItem)
-        .filter(PrintQueueItem.kiosk_id == settings.kiosk_id, PrintQueueItem.status == "waiting")
+        .filter(PrintQueueItem.kiosk_id == kid, PrintQueueItem.status == "waiting")
         .count()
     )
     printing = (
         db.query(PrintQueueItem)
-        .filter(PrintQueueItem.kiosk_id == settings.kiosk_id, PrintQueueItem.status == "printing")
+        .filter(PrintQueueItem.kiosk_id == kid, PrintQueueItem.status == "printing")
         .first()
     )
     return {
-        "kiosk_id": settings.kiosk_id,
+        "kiosk_id": kid,
         "queue_paused": kiosk.queue_paused if kiosk else False,
         "waiting_count": waiting,
         "currently_printing_job_id": printing.print_job_id if printing else None,
@@ -177,21 +237,24 @@ def create_kiosk_session(
         session_id=row.session_id,
         source_mode=row.source_mode,
         kiosk_id=row.kiosk_id,
-        expires_in_seconds=sys_cfg.session_timeout_seconds if sys_cfg else 180,
+        expires_in_seconds=900 if row.source_mode == "mobile" else (sys_cfg.session_timeout_seconds if sys_cfg else 180),
         created_at=created_at,
     )
 
 
 @router.post("/qr-session", response_model=QrSessionCreateResponse)
-def create_qr_mobile_session(db: Session = Depends(get_db)):
-    data = session_manager.create_qr_token(db)
+def create_qr_mobile_session(
+    request: Request,
+    kiosk_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    data = session_manager.create_qr_token(db, kiosk_id=kiosk_id, request_base_url=_request_origin(request))
     qr_b64 = generate_qr_base64(data["mobile_url"])
     return QrSessionCreateResponse(
         qr_token=data["qr_token"],
         kiosk_id=data["kiosk_id"],
         mobile_url=data["mobile_url"],
         qr_image_base64=qr_b64,
-        wifi_network_name=data["wifi_network_name"],
         expires_in_seconds=data["expires_in_seconds"],
         expires_at=data["expires_at"],
     )

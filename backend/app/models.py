@@ -32,7 +32,7 @@ class Admin(Base):
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[str] = mapped_column(String(32), default="superadmin", nullable=False)  # superadmin | operator
+    role: Mapped[str] = mapped_column(String(32), default="superadmin", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -48,6 +48,19 @@ class Kiosk(Base):
     location: Mapped[str] = mapped_column(String(128), default="Main Lobby", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     queue_paused: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    # Per-kiosk device authentication & printer telemetry (supports multiple kiosks cleanly)
+    device_token_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    printer_name: Mapped[str] = mapped_column(String(255), default="Kiosk Printer", nullable=False)
+    printer_status: Mapped[str] = mapped_column(String(32), default="offline", nullable=False)
+    printer_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    supports_color: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    supports_duplex: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    supported_paper_sizes: Mapped[list] = mapped_column(
+        JSON, default=lambda: ["A4", "A3", "Letter", "Legal"], nullable=False
+    )
+    max_copies: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
+
     last_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
@@ -57,10 +70,10 @@ class CustomerSession(Base):
 
     session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     kiosk_id: Mapped[str] = mapped_column(String(32), default="KIOSK-01", nullable=False, index=True)
-    source_mode: Mapped[str] = mapped_column(String(16), default="usb", nullable=False, index=True)  # usb | mobile
+    source_mode: Mapped[str] = mapped_column(String(16), default="usb", nullable=False, index=True)
     qr_token_id: Mapped[Optional[str]] = mapped_column(String(64), unique=True, nullable=True, index=True)
     qr_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    status: Mapped[str] = mapped_column(String(24), default="active", nullable=False, index=True)  # active | expired | closed
+    status: Mapped[str] = mapped_column(String(24), default="active", nullable=False, index=True)
     client_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -118,7 +131,7 @@ class PrintJob(Base):
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     session_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     kiosk_id: Mapped[str] = mapped_column(String(32), default="KIOSK-01", nullable=False, index=True)
-    source_mode: Mapped[str] = mapped_column(String(16), default="usb", nullable=False, index=True)  # usb | mobile
+    source_mode: Mapped[str] = mapped_column(String(16), default="usb", nullable=False, index=True)
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(64), unique=True, nullable=True)
 
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -196,7 +209,7 @@ class PrintQueueItem(Base):
     kiosk_id: Mapped[str] = mapped_column(String(32), default="KIOSK-01", nullable=False, index=True)
     source_mode: Mapped[str] = mapped_column(String(16), default="usb", nullable=False)
     priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False, index=True)
-    status: Mapped[str] = mapped_column(String(24), default="waiting", nullable=False, index=True)  # waiting | printing | completed | failed | cancelled
+    status: Mapped[str] = mapped_column(String(24), default="waiting", nullable=False, index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
@@ -284,7 +297,7 @@ class RefundRecord(Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     currency: Mapped[str] = mapped_column(String(8), default="INR", nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
-    record_type: Mapped[str] = mapped_column(String(24), default="refund", nullable=False)  # refund | credit
+    record_type: Mapped[str] = mapped_column(String(24), default="refund", nullable=False)
     admin_id: Mapped[Optional[int]] = mapped_column(ForeignKey("admins.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
@@ -297,7 +310,7 @@ class SystemSettings(Base):
     default_language: Mapped[str] = mapped_column(String(16), default="en", nullable=False)
     session_timeout_seconds: Mapped[int] = mapped_column(Integer, default=180, nullable=False)
     qr_token_ttl_seconds: Mapped[int] = mapped_column(Integer, default=300, nullable=False)
-    wifi_network_name: Mapped[str] = mapped_column(String(128), default="SmartPrint-Kiosk-WiFi", nullable=False)
+    wifi_network_name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     file_retention_minutes: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     abandoned_upload_minutes: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
     max_upload_size_mb: Mapped[int] = mapped_column(Integer, default=25, nullable=False)

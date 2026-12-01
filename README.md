@@ -6,7 +6,8 @@ A production-oriented, self-service public document-printing kiosk built for sin
 
 1. **Dual-Mode Customer Platform (Shared Backend & Centralized Queue)**:
    - **Mode 1 — USB + Touchscreen (`/`)**: Safely detects removable USB drives, restricts browsing strictly to removable storage (never executes or deletes USB originals), lets customers select supported documents, preview alignment, pay, print, and safely eject USB.
-   - **Mode 2 — QR Code + Mobile (`/m?qr=...`)**: Kiosk displays a short-lived signed QR code pointing to the local Wi-Fi web app. Customers scan with their smartphone camera (no app install) and complete upload, processing, preview, print settings, payment, and **real-time SSE queue tracking** entirely on their phone.
+   - **Mode 2 — QR Code + 4G/5G Mobile (`/m?kiosk=KIOSK-01`)**: Kiosk displays a permanent QR code pointing to the hosted HTTPS web app (`https://<domain>/m?kiosk=<KIOSK_ID>`). Customers use their own 4G/5G mobile internet (no Wi-Fi or app install needed) and complete upload, alignment preview, print settings, payment, and **real-time SSE queue tracking** on their phone.
+   - **Multi-Kiosk Outbound Controller (`pc_agent.py`)**: Each Windows PC or Raspberry Pi kiosk connects outbound over HTTPS + WebSockets (`/api/agent/ws`) using a unique per-kiosk device token—zero inbound ports required.
    - **Centralized Print Queue**: Single FIFO/priority queue (`print_queue`) served sequentially by a single-printer worker (`queue_worker.py`) with restart recovery and admin pause/resume.
 
 2. **Strict Document Content Preservation (Geometric Processing Only)**:
