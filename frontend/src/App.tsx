@@ -302,7 +302,7 @@ export const KioskFlow: React.FC = () => {
 
 export function App() {
   const path = window.location.pathname;
-  if (path.startsWith('/admin')) return <AdminPortal />;
+  if (path.toLowerCase().startsWith('/admin')) return <AdminPortal />;
   if (path.startsWith('/m')) return <MobileApp />;
   return <KioskFlow />;
 }

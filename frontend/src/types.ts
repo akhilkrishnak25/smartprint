@@ -219,3 +219,129 @@ export type KioskScreen =
   | 'printing'
   | 'success'
   | 'error';
+
+export type EnhancementMode =
+  | 'original'
+  | 'auto_enhance'
+  | 'black_white'
+  | 'grayscale'
+  | 'high_clarity';
+
+export interface OcrSuggestion {
+  id: string;
+  original_word: string;
+  line_number: number;
+  char_start: number;
+  char_end: number;
+  candidates: string[];
+  selected_correction?: string | null;
+  confidence?: number | null;
+  protected: boolean;
+  protected_reason?: string | null;
+  requires_manual_review: boolean;
+  status: 'pending' | 'accepted' | 'rejected' | 'manual_review';
+}
+
+export interface OcrResult {
+  status: 'completed' | 'unavailable' | 'failed' | 'skipped';
+  source: 'tesseract_ocr' | 'pdf_vector_text' | 'none';
+  original_text: string;
+  suggested_text: string;
+  suggestions: OcrSuggestion[];
+  word_count: number;
+  flagged_count: number;
+  protected_count: number;
+  average_confidence?: number | null;
+  spell_engine: string;
+  error_message?: string | null;
+}
+
+export interface AiPageResult {
+  page_id: number;
+  page_number: number;
+  edge_detected: boolean;
+  edge_method: string;
+  edge_confidence: number;
+  fallback_reason?: string | null;
+  corners?: number[][] | null;
+  normalized_corners?: number[][] | null;
+  cropped: boolean;
+  perspective_applied: boolean;
+  deskew_angle_deg: number;
+  rotation_deg: number;
+  enhancement_mode: EnhancementMode;
+  differs_from_original?: boolean;
+  notes: string[];
+  ocr?: OcrResult | null;
+}
+
+export interface AiCorrectionState {
+  job_id: string;
+  enabled: boolean;
+  status: string;
+  fallback_to_original: boolean;
+  options?: {
+    auto_detect_edges: boolean;
+    auto_crop: boolean;
+    auto_straighten: boolean;
+    enhancement_mode: EnhancementMode;
+    run_ocr: boolean;
+  };
+  edge_detection_status: string;
+  edges_detected_count: number;
+  edges_failed_count: number;
+  ocr_status: string;
+  processing_time_ms: number;
+  error_message?: string | null;
+  pages: AiPageResult[];
+}
+
+export interface AiJobEnvelope {
+  job_id: string;
+  is_raster_source: boolean;
+  use_adjusted_version: boolean;
+  engine: {
+    tesseract_available: boolean;
+    tesseract_version?: string | null;
+    spellchecker_available: boolean;
+  };
+  state: AiCorrectionState | null;
+}
+
+export interface AdminAiMetrics {
+  ai_correction_status: string;
+  ocr_processing_status: string;
+  engine: {
+    tesseract_available: boolean;
+    tesseract_version?: string | null;
+    spellchecker_available: boolean;
+    languagetool_url?: string | null;
+  };
+  documents_processed: number;
+  successful_edge_detections: number;
+  failed_edge_detections: number;
+  ocr_completed_jobs: number;
+  ocr_failed_jobs: number;
+  avg_processing_time_ms: number;
+  error_count: number;
+  recent_errors: Array<{
+    job_id: string;
+    error_message: string;
+    edge_detection_status: string;
+    ocr_status: string;
+    updated_at: string;
+  }>;
+  recent_jobs: Array<{
+    job_id: string;
+    enhancement_mode: string;
+    edge_detection_status: string;
+    edges_detected_count: number;
+    edges_failed_count: number;
+    ocr_status: string;
+    ocr_issues_count: number;
+    processing_time_ms: number;
+    error_message?: string | null;
+    updated_at: string;
+  }>;
+}
+

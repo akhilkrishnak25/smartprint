@@ -26,7 +26,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { adminFetch, adminLogin } from '../../api';
-import type { PrintJob } from '../../types';
+import type { AdminAiMetrics, PrintJob } from '../../types';
 import { Button, Card, Modal, StatusBadge, ToastBanner } from '../ui/Primitives';
 
 type AdminTab =
@@ -51,6 +51,7 @@ export const AdminPortal: React.FC = () => {
   const [notice, setNotice] = useState<{ type: 'info' | 'success' | 'error'; msg: string } | null>(null);
 
   const [overview, setOverview] = useState<any>(null);
+  const [aiMetrics, setAiMetrics] = useState<AdminAiMetrics | null>(null);
   const [kiosks, setKiosks] = useState<any[]>([]);
   const [newKioskId, setNewKioskId] = useState('');
   const [newKioskName, setNewKioskName] = useState('');
@@ -82,7 +83,12 @@ export const AdminPortal: React.FC = () => {
   const loadTab = async (activeTab: AdminTab, authToken: string) => {
     try {
       if (activeTab === 'overview') {
-        setOverview(await adminFetch('/dashboard', authToken));
+        const [ov, ai] = await Promise.all([
+          adminFetch('/dashboard', authToken),
+          adminFetch('/ai-metrics', authToken).catch(() => null),
+        ]);
+        setOverview(ov);
+        if (ai) setAiMetrics(ai);
       } else if (activeTab === 'kiosks') {
         setKiosks(await adminFetch('/kiosks', authToken));
       } else if (activeTab === 'queue') {
@@ -478,6 +484,56 @@ export const AdminPortal: React.FC = () => {
                 </div>
               </Card>
             </div>
+
+            {aiMetrics && (
+              <Card padding="md" className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-bold text-slate-900">AI Document Correction &amp; OCR Telemetry</h3>
+                    <p className="text-xs text-slate-500">
+                      OpenCV edge/perspective correction, enhancement, and Tesseract OCR review status
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusBadge
+                      status={aiMetrics.ai_correction_status === 'active' ? 'online' : 'offline'}
+                      label={`AI: ${aiMetrics.ai_correction_status}`}
+                    />
+                    <StatusBadge
+                      status={aiMetrics.ocr_processing_status === 'ready' ? 'online' : 'paused'}
+                      label={`OCR: ${aiMetrics.ocr_processing_status === 'ready' ? 'Tesseract Ready' : 'Fallback Mode'}`}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                  {[
+                    ['Docs Processed', aiMetrics.documents_processed],
+                    ['Edges Detected', aiMetrics.successful_edge_detections],
+                    ['Edge Fallbacks', aiMetrics.failed_edge_detections],
+                    ['OCR Completed', aiMetrics.ocr_completed_jobs],
+                    ['Avg Time', `${aiMetrics.avg_processing_time_ms} ms`],
+                    ['Correction Errors', aiMetrics.error_count],
+                  ].map(([label, val]) => (
+                    <div key={String(label)} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">{label}</p>
+                      <p className="mt-1 text-lg font-extrabold tabular-nums text-slate-900">{val}</p>
+                    </div>
+                  ))}
+                </div>
+
+                {aiMetrics.recent_errors.length > 0 && (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-3 text-xs space-y-1">
+                    <p className="font-bold text-rose-800">Recent AI Correction Errors / Fallbacks</p>
+                    {aiMetrics.recent_errors.slice(0, 5).map((err) => (
+                      <p key={err.job_id} className="font-mono text-[11px] text-rose-700">
+                        {err.job_id}: {err.error_message}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            )}
           </div>
         )}
 

@@ -339,3 +339,29 @@ class AuditLog(Base):
     __table_args__ = (
         Index("ix_audit_logs_resource", "resource_type", "resource_id"),
     )
+
+
+class AICorrectionMetric(Base):
+    __tablename__ = "ai_correction_metrics"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    print_job_id: Mapped[str] = mapped_column(
+        ForeignKey("print_jobs.id", ondelete="CASCADE"), unique=True, nullable=False, index=True
+    )
+    kiosk_id: Mapped[str] = mapped_column(String(32), default="KIOSK-01", nullable=False, index=True)
+    ai_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    enhancement_mode: Mapped[str] = mapped_column(String(32), default="original", nullable=False)
+    edge_detection_status: Mapped[str] = mapped_column(String(24), default="skipped", nullable=False)
+    edges_detected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    edges_failed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    crop_applied: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    perspective_applied: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    deskew_applied: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ocr_status: Mapped[str] = mapped_column(String(24), default="not_run", nullable=False)
+    ocr_word_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ocr_issues_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processing_time_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.database import get_db
 from app.models import (
+    AICorrectionMetric,
     Admin,
     AuditLog,
     Kiosk,
@@ -888,3 +889,66 @@ def get_audit_logs(
     db: Session = Depends(get_db),
 ):
     return db.query(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit).all()
+
+
+@router.get("/ai-metrics")
+def get_admin_ai_metrics(
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Return AI document correction & OCR telemetry for the Admin Dashboard."""
+    from app.services.ai_correction.ocr_corrector import check_ocr_availability
+
+    engine_info = check_ocr_availability()
+    rows = (
+        db.query(AICorrectionMetric)
+        .order_by(AICorrectionMetric.updated_at.desc())
+        .limit(200)
+        .all()
+    )
+    docs_processed = len(rows)
+    successful_edges = sum(r.edges_detected_count for r in rows)
+    failed_edges = sum(r.edges_failed_count for r in rows)
+    ocr_completed = sum(1 for r in rows if r.ocr_status == "completed")
+    ocr_failed = sum(1 for r in rows if r.ocr_status in ("failed", "unavailable"))
+    avg_time_ms = round(sum(r.processing_time_ms for r in rows) / docs_processed) if docs_processed else 0
+    errors = [
+        {
+            "job_id": r.print_job_id,
+            "error_message": r.error_message,
+            "edge_detection_status": r.edge_detection_status,
+            "ocr_status": r.ocr_status,
+            "updated_at": r.updated_at,
+        }
+        for r in rows
+        if r.error_message
+    ][:10]
+
+    return {
+        "ai_correction_status": "active",
+        "ocr_processing_status": "ready" if engine_info.get("tesseract_available") else "tesseract_missing_fallback",
+        "engine": engine_info,
+        "documents_processed": docs_processed,
+        "successful_edge_detections": successful_edges,
+        "failed_edge_detections": failed_edges,
+        "ocr_completed_jobs": ocr_completed,
+        "ocr_failed_jobs": ocr_failed,
+        "avg_processing_time_ms": avg_time_ms,
+        "error_count": len(errors),
+        "recent_errors": errors,
+        "recent_jobs": [
+            {
+                "job_id": r.print_job_id,
+                "enhancement_mode": r.enhancement_mode,
+                "edge_detection_status": r.edge_detection_status,
+                "edges_detected_count": r.edges_detected_count,
+                "edges_failed_count": r.edges_failed_count,
+                "ocr_status": r.ocr_status,
+                "ocr_issues_count": r.ocr_issues_count,
+                "processing_time_ms": r.processing_time_ms,
+                "error_message": r.error_message,
+                "updated_at": r.updated_at,
+            }
+            for r in rows[:20]
+        ],
+    }

@@ -50,6 +50,20 @@ def cleanup_job_files(db: Session, job: PrintJob, reason: str = "retention_polic
                         pp.unlink()
                     except Exception:
                         pass
+                edge_prev = pp.parent / f"page_{page.page_number}_edges.png"
+                if edge_prev.exists() and edge_prev.is_file():
+                    try:
+                        edge_prev.unlink()
+                    except Exception:
+                        pass
+
+    if job.adjusted_pdf_path:
+        ai_state = Path(job.adjusted_pdf_path).parent / "ai_state.json"
+        if ai_state.exists() and ai_state.is_file():
+            try:
+                ai_state.unlink()
+            except Exception:
+                pass
 
     job.files_cleaned_up = True
     job.original_file_path = None

@@ -1,4 +1,7 @@
 import type {
+  AiCorrectionState,
+  AiJobEnvelope,
+  EnhancementMode,
   KioskConfig,
   PaymentTransaction,
   PriceQuote,
@@ -258,6 +261,93 @@ export async function fetchFinalPreviewPdfBlobUrl(sessionId: string, jobId: stri
   const res = await fetch(`/api/documents/jobs/${encodeURIComponent(jobId)}/final-preview.pdf?t=${Date.now()}`, {
     headers: { 'X-Kiosk-Session': sessionId },
   });
+  if (!res.ok) await parseError(res);
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+// --- AI Document Correction & OCR APIs ---
+
+export async function fetchJobAiState(sessionId: string, jobId: string): Promise<AiJobEnvelope> {
+  const res = await fetch(`/api/ai-correction/jobs/${encodeURIComponent(jobId)}`, {
+    headers: { 'X-Kiosk-Session': sessionId },
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function processJobAiCorrection(
+  sessionId: string,
+  jobId: string,
+  payload: {
+    enabled: boolean;
+    auto_detect_edges: boolean;
+    auto_crop: boolean;
+    auto_straighten: boolean;
+    enhancement_mode: EnhancementMode;
+    run_ocr: boolean;
+    page_id?: number;
+  },
+): Promise<{ job: PrintJob; state: AiCorrectionState }> {
+  const res = await fetch(`/api/ai-correction/jobs/${encodeURIComponent(jobId)}/process`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function runJobOcr(
+  sessionId: string,
+  jobId: string,
+  pageId?: number,
+): Promise<{ job: PrintJob; state: AiCorrectionState }> {
+  const res = await fetch(`/api/ai-correction/jobs/${encodeURIComponent(jobId)}/ocr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify({ page_id: pageId }),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function applyOcrDecision(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+  decisions: Record<string, { action: 'accept' | 'reject' | 'reset'; replacement?: string }>,
+): Promise<{ updated: boolean; state: AiCorrectionState }> {
+  const res = await fetch(`/api/ai-correction/jobs/${encodeURIComponent(jobId)}/ocr/decision`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify({ page_id: pageId, decisions }),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function resetJobAiCorrection(
+  sessionId: string,
+  jobId: string,
+): Promise<{ job: PrintJob; state: AiCorrectionState }> {
+  const res = await fetch(`/api/ai-correction/jobs/${encodeURIComponent(jobId)}/reset`, {
+    method: 'POST',
+    headers: { 'X-Kiosk-Session': sessionId },
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function fetchEdgePreviewBlobUrl(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+): Promise<string> {
+  const res = await fetch(
+    `/api/ai-correction/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/edge-preview?t=${Date.now()}`,
+    { headers: { 'X-Kiosk-Session': sessionId } },
+  );
   if (!res.ok) await parseError(res);
   const blob = await res.blob();
   return URL.createObjectURL(blob);

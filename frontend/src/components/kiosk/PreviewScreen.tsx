@@ -11,13 +11,20 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  applyOcrDecision,
+  fetchEdgePreviewBlobUrl,
   fetchFinalPreviewPdfBlobUrl,
+  fetchJobAiState,
   fetchProtectedImageBlobUrl,
+  processJobAiCorrection,
+  resetJobAiCorrection,
   rotateJobPage,
+  runJobOcr,
   updateJobPages,
 } from '../../api';
-import type { PrintJob } from '../../types';
+import type { AiCorrectionState, EnhancementMode, PrintJob } from '../../types';
 import { Button, Card, Modal, StatusBadge, ToastBanner } from '../ui/Primitives';
+import { AiCorrectionPanel } from './AiCorrectionPanel';
 
 interface PreviewScreenProps {
   sessionId: string;
@@ -39,8 +46,23 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
   const [zoom, setZoom] = useState(1);
   const [busy, setBusy] = useState(false);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
+  const [edgeUrls, setEdgeUrls] = useState<Record<number, string>>({});
+  const [previewRevision, setPreviewRevision] = useState(0);
   const [finalPdfUrl, setFinalPdfUrl] = useState<string | null>(null);
   const [confirmRemovePageId, setConfirmRemovePageId] = useState<number | null>(null);
+
+  const [aiEnabled, setAiEnabled] = useState(true);
+  const [autoDetectEdges, setAutoDetectEdges] = useState(true);
+  const [autoCrop, setAutoCrop] = useState(true);
+  const [autoStraighten, setAutoStraighten] = useState(true);
+  const [enhancementMode, setEnhancementMode] = useState<EnhancementMode>('auto_enhance');
+  const [showEdgeOverlay, setShowEdgeOverlay] = useState(false);
+  const [showCompareSideBySide, setShowCompareSideBySide] = useState(false);
+  const [aiState, setAiState] = useState<AiCorrectionState | null>(null);
+  const [tesseractAvailable, setTesseractAvailable] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   const activePage = orderedPages[Math.min(activeIndex, Math.max(0, orderedPages.length - 1))];
   const version: 'adjusted' | 'original' = job.use_adjusted_version ? 'adjusted' : 'original';
@@ -51,18 +73,23 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
 
     async function loadImages() {
       const nextMap: Record<string, string> = {};
+      const versionsToLoad: Array<'adjusted' | 'original'> = showCompareSideBySide
+        ? ['original', 'adjusted']
+        : [version];
       for (const page of orderedPages) {
-        const key = `${page.id}_${version}`;
-        try {
-          const url = await fetchProtectedImageBlobUrl(sessionId, job.id, page.id, version);
-          if (cancelled) {
-            URL.revokeObjectURL(url);
-            return;
+        for (const v of versionsToLoad) {
+          const key = `${page.id}_${v}`;
+          try {
+            const url = await fetchProtectedImageBlobUrl(sessionId, job.id, page.id, v);
+            if (cancelled) {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            created.push(url);
+            nextMap[key] = url;
+          } catch {
+            // ignore transient failure
           }
-          created.push(url);
-          nextMap[key] = url;
-        } catch {
-          // ignore transient failure
         }
       }
       if (!cancelled) {
@@ -79,7 +106,72 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
       created.forEach((u) => URL.revokeObjectURL(u));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, job.id, version, job.pages.length]);
+  }, [sessionId, job.id, version, job.pages.length, previewRevision, showCompareSideBySide]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function bootstrapAi() {
+      try {
+        const env = await fetchJobAiState(sessionId, job.id);
+        if (cancelled) return;
+        setTesseractAvailable(Boolean(env.engine?.tesseract_available));
+        if (env.state) {
+          setAiState(env.state);
+          setAiEnabled(env.state.enabled);
+          if (env.state.options) {
+            setAutoDetectEdges(env.state.options.auto_detect_edges);
+            setAutoCrop(env.state.options.auto_crop);
+            setAutoStraighten(env.state.options.auto_straighten);
+            setEnhancementMode(env.state.options.enhancement_mode);
+          }
+        } else if (env.is_raster_source) {
+          // Automatically run initial edge detection, crop, straighten & enhancement for scanned/camera images
+          setAiBusy(true);
+          const res = await processJobAiCorrection(sessionId, job.id, {
+            enabled: true,
+            auto_detect_edges: true,
+            auto_crop: true,
+            auto_straighten: true,
+            enhancement_mode: 'auto_enhance',
+            run_ocr: false,
+          });
+          if (cancelled) return;
+          onJobUpdated(res.job);
+          setAiState(res.state);
+          setPreviewRevision((r) => r + 1);
+        }
+      } catch {
+        // Never block preview if AI status probe fails
+      } finally {
+        if (!cancelled) setAiBusy(false);
+      }
+    }
+    void bootstrapAi();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, job.id]);
+
+  useEffect(() => {
+    if (!showEdgeOverlay || !activePage) return;
+    let cancelled = false;
+    let createdUrl: string | null = null;
+    fetchEdgePreviewBlobUrl(sessionId, job.id, activePage.id)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        createdUrl = url;
+        setEdgeUrls((prev) => ({ ...prev, [activePage.id]: url }));
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [showEdgeOverlay, activePage, sessionId, job.id, previewRevision]);
 
   const syncPages = async (
     selectedIds: number[],
@@ -154,6 +246,97 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
     }
   };
 
+  const handleApplyAiCorrections = async () => {
+    setAiBusy(true);
+    setAiError(null);
+    try {
+      const res = await processJobAiCorrection(sessionId, job.id, {
+        enabled: aiEnabled,
+        auto_detect_edges: autoDetectEdges,
+        auto_crop: autoCrop,
+        auto_straighten: autoStraighten,
+        enhancement_mode: enhancementMode,
+        run_ocr: false,
+      });
+      onJobUpdated(res.job);
+      setAiState(res.state);
+      if (res.state.error_message) setAiError(res.state.error_message);
+      setPreviewRevision((r) => r + 1);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI correction failed.');
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const handleToggleAiEnabled = async (nextEnabled: boolean) => {
+    setAiEnabled(nextEnabled);
+    if (!nextEnabled) {
+      setAiBusy(true);
+      try {
+        const res = await resetJobAiCorrection(sessionId, job.id);
+        onJobUpdated(res.job);
+        setAiState(res.state);
+        setShowEdgeOverlay(false);
+        setPreviewRevision((r) => r + 1);
+      } finally {
+        setAiBusy(false);
+      }
+    }
+  };
+
+  const handleResetAiOriginal = async () => {
+    setAiBusy(true);
+    setAiError(null);
+    try {
+      const res = await resetJobAiCorrection(sessionId, job.id);
+      onJobUpdated(res.job);
+      setAiState(res.state);
+      setEnhancementMode('original');
+      setShowEdgeOverlay(false);
+      setPreviewRevision((r) => r + 1);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Reset failed.');
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const handleRunOcr = async () => {
+    if (!activePage) return;
+    setOcrBusy(true);
+    setAiError(null);
+    try {
+      const res = await runJobOcr(sessionId, job.id, activePage.id);
+      onJobUpdated(res.job);
+      setAiState(res.state);
+      if (res.state.error_message) setAiError(res.state.error_message);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'OCR extraction failed.');
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
+  const handleOcrDecision = async (
+    suggestionId: string,
+    action: 'accept' | 'reject' | 'reset',
+    replacement?: string,
+  ) => {
+    if (!activePage) return;
+    try {
+      const res = await applyOcrDecision(sessionId, job.id, activePage.id, {
+        [suggestionId]: { action, replacement },
+      });
+      if (res.state) setAiState(res.state);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Failed to update suggestion.');
+    }
+  };
+
+  const activeAiPage =
+    aiState?.pages?.find((p) => p.page_id === activePage?.id || p.page_number === activePage?.page_number) || null;
+
   const blankPages = orderedPages.filter((p) => p.is_blank_detected);
   const selectedCount = orderedPages.filter((p) => p.is_selected).length;
 
@@ -221,6 +404,33 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
           message="Geometry/orientation was adjusted for cleaner alignment. Text, names, ID numbers, QR codes, and signatures are preserved unchanged. Switch to Original anytime."
         />
       )}
+
+      <AiCorrectionPanel
+        aiEnabled={aiEnabled}
+        onToggleAiEnabled={(v) => void handleToggleAiEnabled(v)}
+        autoDetectEdges={autoDetectEdges}
+        onChangeAutoDetectEdges={setAutoDetectEdges}
+        autoCrop={autoCrop}
+        onChangeAutoCrop={setAutoCrop}
+        autoStraighten={autoStraighten}
+        onChangeAutoStraighten={setAutoStraighten}
+        enhancementMode={enhancementMode}
+        onChangeEnhancementMode={setEnhancementMode}
+        showEdgeOverlay={showEdgeOverlay}
+        onToggleEdgeOverlay={() => setShowEdgeOverlay((v) => !v)}
+        showCompareSideBySide={showCompareSideBySide}
+        onToggleCompareSideBySide={() => setShowCompareSideBySide((v) => !v)}
+        aiState={aiState}
+        activePageResult={activeAiPage}
+        tesseractAvailable={tesseractAvailable}
+        busy={aiBusy || busy}
+        ocrBusy={ocrBusy}
+        errorMsg={aiError}
+        onApplyCorrections={() => void handleApplyAiCorrections()}
+        onRunOcr={() => void handleRunOcr()}
+        onOcrDecision={(sid, act, repl) => void handleOcrDecision(sid, act, repl)}
+        onResetOriginal={() => void handleResetAiOriginal()}
+      />
 
       {blankPages.length > 0 && !job.blank_pages_confirmed && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-blue-50/90 p-4 text-sm text-blue-950">
@@ -304,7 +514,44 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
           </div>
 
           <div className="flex min-h-[340px] flex-1 items-center justify-center overflow-auto rounded-xl bg-slate-100/90 p-4 sm:min-h-[440px]">
-            {activePage && previewUrls[`${activePage.id}_${version}`] ? (
+            {activePage && showCompareSideBySide ? (
+              <div className="grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="flex flex-col items-center gap-1.5">
+                  <span className="text-[11px] font-bold uppercase text-slate-500">Original</span>
+                  {previewUrls[`${activePage.id}_original`] ? (
+                    <img
+                      src={previewUrls[`${activePage.id}_original`]}
+                      alt={`Original Page ${activePage.page_number}`}
+                      className="max-h-[440px] rounded-lg border border-slate-300 bg-white shadow-sm"
+                    />
+                  ) : (
+                    <p className="text-xs text-slate-500">Loading original...</p>
+                  )}
+                </div>
+                <div className="flex flex-col items-center gap-1.5">
+                  <span className="text-[11px] font-bold uppercase text-blue-600">AI Corrected</span>
+                  {previewUrls[`${activePage.id}_adjusted`] ? (
+                    <img
+                      src={previewUrls[`${activePage.id}_adjusted`]}
+                      alt={`Corrected Page ${activePage.page_number}`}
+                      className="max-h-[440px] rounded-lg border border-blue-300 bg-white shadow-sm"
+                    />
+                  ) : (
+                    <p className="text-xs text-slate-500">Loading corrected...</p>
+                  )}
+                </div>
+              </div>
+            ) : activePage && showEdgeOverlay && edgeUrls[activePage.id] ? (
+              <img
+                src={edgeUrls[activePage.id]}
+                alt={`Detected Edges Page ${activePage.page_number}`}
+                className="max-h-[480px] rounded-lg border border-emerald-400 bg-white shadow-md transition-transform"
+                style={{
+                  transform: `scale(${zoom}) rotate(${activePage.user_rotation_deg}deg)`,
+                  transformOrigin: 'center center',
+                }}
+              />
+            ) : activePage && previewUrls[`${activePage.id}_${version}`] ? (
               <img
                 src={previewUrls[`${activePage.id}_${version}`]}
                 alt={`Page ${activePage.page_number}`}
