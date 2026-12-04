@@ -69,6 +69,40 @@ def _download_with_retry(base: str, headers: dict, job_id: str, kiosk_id: str, m
     raise RuntimeError(f"Document download failed after {max_retries} attempts: {last_err}")
 
 
+def _report_job_status(
+    base: str,
+    headers: dict,
+    job_id: str,
+    kiosk_id: str,
+    printer_status: str,
+    os_spool_job_id: str | None = None,
+    failure_reason: str | None = None,
+) -> None:
+    payload: dict = {"printer_status": printer_status}
+    if os_spool_job_id:
+        payload["os_spool_job_id"] = os_spool_job_id
+    if failure_reason:
+        payload["failure_reason"] = failure_reason
+    res = requests.post(
+        f"{base}/api/agent/jobs/{job_id}/status",
+        headers=headers,
+        params={"kiosk_id": kiosk_id},
+        json=payload,
+        timeout=10,
+    )
+    res.raise_for_status()
+
+
+def _await_terminal_spool_status(backend, printer_name: str, spool, timeout_seconds: float = 90.0):
+    """Poll the OS spooler until a submitted job reaches a terminal state or leaves the spooler."""
+    current = spool
+    deadline = time.monotonic() + timeout_seconds
+    while current.status in {"submitted", "processing"} and time.monotonic() < deadline:
+        time.sleep(1.5)
+        current = backend.get_job_status(printer_name, current.spool_job_id)
+    return current
+
+
 def _process_one_cycle(base: str, kiosk_id: str, agent_token: str) -> None:
     headers = {"X-Agent-Token": agent_token, "X-Kiosk-ID": kiosk_id}
     backend = get_printer_backend()
@@ -77,13 +111,14 @@ def _process_one_cycle(base: str, kiosk_id: str, agent_token: str) -> None:
     if not p_info.is_available:
         return
 
-    claim = requests.get(
+    claim_res = requests.get(
         f"{base}/api/agent/next-job",
         headers=headers,
         params={"kiosk_id": kiosk_id},
         timeout=10,
-    ).json()
-    job = claim.get("job")
+    )
+    claim_res.raise_for_status()
+    job = claim_res.json().get("job")
     if not job:
         return
 
@@ -94,13 +129,7 @@ def _process_one_cycle(base: str, kiosk_id: str, agent_token: str) -> None:
     try:
         tmp_pdf = _download_with_retry(base, headers, job_id, kiosk_id)
     except Exception as dl_exc:
-        requests.post(
-            f"{base}/api/agent/jobs/{job_id}/status",
-            headers=headers,
-            params={"kiosk_id": kiosk_id},
-            json={"printer_status": "download_failed", "failure_reason": str(dl_exc)},
-            timeout=10,
-        )
+        _report_job_status(base, headers, job_id, kiosk_id, "download_failed", failure_reason=str(dl_exc))
         return
 
     try:
@@ -113,23 +142,31 @@ def _process_one_cycle(base: str, kiosk_id: str, agent_token: str) -> None:
             print_side=job["print_side"],
             paper_size=job["paper_size"],
         )
-        reported = "status_unknown" if spool.status == "unknown" else spool.status
-        requests.post(
-            f"{base}/api/agent/jobs/{job_id}/status",
-            headers=headers,
-            params={"kiosk_id": kiosk_id},
-            json={"printer_status": reported, "os_spool_job_id": spool.spool_job_id},
-            timeout=10,
-        )
+        initial_status = "status_unknown" if spool.status == "unknown" else spool.status
+        _report_job_status(base, headers, job_id, kiosk_id, initial_status, os_spool_job_id=spool.spool_job_id)
+
+        final_spool = _await_terminal_spool_status(backend, p_info.printer_name, spool)
+        if final_spool.status == "completed":
+            _report_job_status(base, headers, job_id, kiosk_id, "completed", os_spool_job_id=spool.spool_job_id)
+            logger.info("[%s] Job %s confirmed completed by spooler.", kiosk_id, job_id)
+        elif final_spool.status in {"failed", "cancelled"}:
+            _report_job_status(
+                base,
+                headers,
+                job_id,
+                kiosk_id,
+                "failed",
+                os_spool_job_id=spool.spool_job_id,
+                failure_reason=final_spool.raw_status,
+            )
+            logger.warning("[%s] Job %s %s: %s", kiosk_id, job_id, final_spool.status, final_spool.raw_status)
+        else:
+            # Driver removed the job from spooler without explicit confirmation; unblock queue cleanly.
+            _report_job_status(base, headers, job_id, kiosk_id, "status_unknown", os_spool_job_id=spool.spool_job_id)
+            logger.info("[%s] Job %s left spooler (status_unknown); queue unblocked.", kiosk_id, job_id)
     except Exception as print_exc:
         logger.exception("[%s] Printing job %s failed", kiosk_id, job_id)
-        requests.post(
-            f"{base}/api/agent/jobs/{job_id}/status",
-            headers=headers,
-            params={"kiosk_id": kiosk_id},
-            json={"printer_status": "failed", "failure_reason": str(print_exc)},
-            timeout=10,
-        )
+        _report_job_status(base, headers, job_id, kiosk_id, "failed", failure_reason=str(print_exc))
     finally:
         if tmp_pdf:
             tmp_pdf.unlink(missing_ok=True)
