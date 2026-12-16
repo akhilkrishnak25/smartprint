@@ -220,7 +220,8 @@ def validate_and_convert_to_pdf(
     out_pdf = working_dir / f"{input_path.stem}_working.pdf"
 
     if extension == "pdf":
-        header = input_path.read_bytes()[:1024]
+        with open(input_path, "rb") as f:
+            header = f.read(1024)
         if b"%PDF" not in header:
             raise DocumentValidationError(
                 "CORRUPTED_PDF",
@@ -234,6 +235,7 @@ def validate_and_convert_to_pdf(
                 "Unable to open this PDF. The file may be corrupted.",
             ) from exc
 
+        needs_rewrite = False
         try:
             if doc.needs_pass:
                 if not password:
@@ -241,12 +243,17 @@ def validate_and_convert_to_pdf(
                 auth_ok = doc.authenticate(password)
                 if not auth_ok:
                     raise InvalidPasswordError()
+                needs_rewrite = True
 
             if doc.page_count == 0:
                 raise DocumentValidationError("CORRUPTED_PDF", "This PDF has no readable pages.")
 
-            # Save a clean, unencrypted working copy inside the ephemeral session directory
-            doc.save(str(out_pdf), deflate=True, garbage=3)
+            # Touch first page rect to ensure the page tree is structurally readable
+            _ = doc[0].rect
+
+            if needs_rewrite:
+                # Save a fast unencrypted working copy without expensive stream recompression
+                doc.save(str(out_pdf), deflate=False, garbage=0)
         except DocumentValidationError:
             raise
         except Exception as exc:
@@ -257,25 +264,16 @@ def validate_and_convert_to_pdf(
         finally:
             doc.close()
 
-        # Double-check with pypdf for structural integrity
-        try:
-            reader = PdfReader(str(out_pdf))
-            if len(reader.pages) == 0:
-                raise DocumentValidationError("CORRUPTED_PDF", "PDF contains zero pages.")
-        except DocumentValidationError:
-            raise
-        except Exception as exc:
-            raise DocumentValidationError("CORRUPTED_PDF", "PDF structure validation failed.") from exc
+        if not needs_rewrite:
+            shutil.copy2(input_path, out_pdf)
 
         return out_pdf
 
     if extension in {"jpg", "jpeg", "png"}:
         try:
-            with Image.open(input_path) as img:
-                img.verify()
-            with Image.open(input_path) as img:
+            with Image.open(input_path) as raw_img:
                 # Apply EXIF orientation tag safely without altering content
-                img = ImageOps.exif_transpose(img)
+                img = ImageOps.exif_transpose(raw_img)
                 if img.mode in ("RGBA", "LA", "P"):
                     bg = Image.new("RGB", img.size, (255, 255, 255))
                     if img.mode == "P":
@@ -287,19 +285,33 @@ def validate_and_convert_to_pdf(
                 else:
                     rgb_img = img
 
+                # Cap oversized phone camera photos (>2400px) to ~220+ DPI A4 ceiling for fast processing
+                max_dim = 2400
+                w_px, h_px = rgb_img.size
+                if max(w_px, h_px) > max_dim:
+                    scale = max_dim / float(max(w_px, h_px))
+                    rgb_img = rgb_img.resize(
+                        (max(64, int(round(w_px * scale))), max(64, int(round(h_px * scale)))),
+                        Image.Resampling.LANCZOS,
+                    )
+
                 # Embed image cleanly into a PDF page sized to its aspect ratio at 150 DPI equivalent
-                dpi = img.info.get("dpi", (150, 150))
+                dpi = raw_img.info.get("dpi", (150, 150))
                 dpi_x = dpi[0] if isinstance(dpi, tuple) and dpi[0] >= 72 else 150
                 dpi_y = dpi[1] if isinstance(dpi, tuple) and dpi[1] >= 72 else 150
                 pt_w = max(72.0, rgb_img.width * 72.0 / dpi_x)
                 pt_h = max(72.0, rgb_img.height * 72.0 / dpi_y)
 
                 buf = io.BytesIO()
-                rgb_img.save(buf, format="PNG")
+                if extension == "png" and max(rgb_img.size) <= 1600:
+                    rgb_img.save(buf, format="PNG", compress_level=1)
+                else:
+                    rgb_img.save(buf, format="JPEG", quality=92)
+
                 doc = fitz.open()
                 page = doc.new_page(width=pt_w, height=pt_h)
                 page.insert_image(fitz.Rect(0, 0, pt_w, pt_h), stream=buf.getvalue())
-                doc.save(str(out_pdf))
+                doc.save(str(out_pdf), deflate=False, garbage=0)
                 doc.close()
                 return out_pdf
         except DocumentValidationError:

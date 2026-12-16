@@ -185,8 +185,8 @@ def _process_pages_worker(
                 )
                 continue
 
-            # Render at 200 DPI for crisp enhancement without excessive memory usage
-            dpi = 200 if not has_vector_text or enhancement_mode != "original" else 150
+            # Render at 175 DPI when enhancement/raster correction applies, 120 DPI otherwise
+            dpi = 175 if not has_vector_text or enhancement_mode != "original" else 120
             hi_pix = page.get_pixmap(dpi=dpi, alpha=False)
             raw_bgr = _clamp_image_size(_pixmap_to_bgr(hi_pix))
 
@@ -221,27 +221,37 @@ def _process_pages_worker(
             # Save edge-overlay preview image in previews_dir if edges were detected
             if corr.edge_result.detected and corr.edge_result.corners:
                 overlay = draw_edge_overlay(raw_bgr, corr.edge_result.corners)
+                overlay_prev = _clamp_image_size(overlay, max_pixels=1_200_000)
                 overlay_path = previews_dir / f"page_{page_num}_edges.png"
-                cv2.imwrite(str(overlay_path), overlay)
+                cv2.imwrite(str(overlay_path), overlay_prev, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+
+            adj_prev_path = previews_dir / f"page_{page_num}_adj.png"
+            orig_prev_path = previews_dir / f"page_{page_num}_orig.png"
 
             # Write adjusted PDF page: preserve vector PDF if unchanged and no raster enhancement requested
             if page_changed:
-                rgb = cv2.cvtColor(enhanced_bgr, cv2.COLOR_BGR2RGB)
-                pil_img = Image.fromarray(rgb)
-                pt_w = max(72.0, pil_img.width * 72.0 / float(dpi))
-                pt_h = max(72.0, pil_img.height * 72.0 / float(dpi))
+                eh, ew = enhanced_bgr.shape[:2]
+                pt_w = max(72.0, ew * 72.0 / float(dpi))
+                pt_h = max(72.0, eh * 72.0 / float(dpi))
                 adj_page = adj_doc.new_page(width=pt_w, height=pt_h)
-                tmp_png = temp_dir / f"page_{page_num}.png"
-                pil_img.save(str(tmp_png), format="PNG", optimize=True)
-                adj_page.insert_image(fitz.Rect(0, 0, pt_w, pt_h), filename=str(tmp_png))
+                if enhancement_mode == "black_white":
+                    ok, encoded = cv2.imencode(".png", enhanced_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                else:
+                    ok, encoded = cv2.imencode(".jpg", enhanced_bgr, [cv2.IMWRITE_JPEG_QUALITY, 93])
+                if ok:
+                    adj_page.insert_image(fitz.Rect(0, 0, pt_w, pt_h), stream=encoded.tobytes())
+                else:
+                    adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
+                prev_bgr = _clamp_image_size(enhanced_bgr, max_pixels=1_200_000)
+                cv2.imwrite(str(adj_prev_path), prev_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
             else:
                 adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
                 adj_page = adj_doc[-1]
-
-            # Update customer adjusted preview image (rendered at 140 DPI)
-            adj_pix = adj_page.get_pixmap(dpi=140, alpha=False)
-            adj_prev_path = previews_dir / f"page_{page_num}_adj.png"
-            adj_pix.save(str(adj_prev_path))
+                if orig_prev_path.exists():
+                    shutil.copy2(orig_prev_path, adj_prev_path)
+                else:
+                    adj_pix = adj_page.get_pixmap(dpi=110, alpha=False)
+                    cv2.imwrite(str(adj_prev_path), _pixmap_to_bgr(adj_pix), [cv2.IMWRITE_PNG_COMPRESSION, 1])
 
             ocr_dict: Optional[Dict[str, Any]] = None
             if run_ocr:
@@ -275,10 +285,17 @@ def _process_pages_worker(
                 }
             )
 
-        adj_doc.save(str(adjusted_pdf_path), deflate=True, garbage=3)
+        if any_changes:
+            adj_doc.save(str(adjusted_pdf_path), deflate=False, garbage=0)
+        else:
+            adj_doc.close()
+            shutil.copy2(working_pdf_path, adjusted_pdf_path)
     finally:
         src_doc.close()
-        adj_doc.close()
+        try:
+            adj_doc.close()
+        except Exception:
+            pass
 
     return {
         "any_changes": any_changes,

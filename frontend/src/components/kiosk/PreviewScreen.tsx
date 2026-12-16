@@ -76,26 +76,51 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
       const versionsToLoad: Array<'adjusted' | 'original'> = showCompareSideBySide
         ? ['original', 'adjusted']
         : [version];
-      for (const page of orderedPages) {
+
+      // Prioritize active page first, then fetch remaining pages concurrently in small batches
+      const activeId = orderedPages[Math.min(activeIndex, Math.max(0, orderedPages.length - 1))]?.id;
+      const prioritized = [
+        ...orderedPages.filter((p) => p.id === activeId),
+        ...orderedPages.filter((p) => p.id !== activeId),
+      ];
+      const tasks: Array<{ pageId: number; v: 'adjusted' | 'original' }> = [];
+      for (const page of prioritized) {
         for (const v of versionsToLoad) {
-          const key = `${page.id}_${v}`;
-          try {
-            const url = await fetchProtectedImageBlobUrl(sessionId, job.id, page.id, v);
-            if (cancelled) {
-              URL.revokeObjectURL(url);
-              return;
-            }
-            created.push(url);
-            nextMap[key] = url;
-          } catch {
-            // ignore transient failure
-          }
+          tasks.push({ pageId: page.id, v });
         }
       }
+
+      const BATCH_SIZE = 4;
+      for (let i = 0; i < tasks.length; i += BATCH_SIZE) {
+        if (cancelled) return;
+        const batch = tasks.slice(i, i + BATCH_SIZE);
+        await Promise.all(
+          batch.map(async ({ pageId, v }) => {
+            try {
+              const url = await fetchProtectedImageBlobUrl(sessionId, job.id, pageId, v);
+              if (cancelled) {
+                URL.revokeObjectURL(url);
+                return;
+              }
+              created.push(url);
+              nextMap[`${pageId}_${v}`] = url;
+            } catch {
+              // ignore transient failure
+            }
+          }),
+        );
+        if (!cancelled && i === 0) {
+          setPreviewUrls((prev) => ({ ...prev, ...nextMap }));
+        }
+      }
+
       if (!cancelled) {
         setPreviewUrls((prev) => {
-          Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
-          return nextMap;
+          const nextValues = new Set(Object.values(nextMap));
+          Object.values(prev).forEach((u) => {
+            if (!nextValues.has(u)) URL.revokeObjectURL(u);
+          });
+          return { ...nextMap };
         });
       }
     }

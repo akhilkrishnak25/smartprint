@@ -29,7 +29,11 @@ from app.services.converter_service import (
     validate_and_convert_to_pdf,
     validate_file_extension,
 )
-from app.services.document_processor import build_print_ready_pdf, process_document_pages
+from app.services.document_processor import (
+    build_print_ready_pdf,
+    process_document_pages,
+    render_single_page_preview,
+)
 from app.services.job_state_machine import JobStatus, transition_job_status
 from app.services.pricing_service import calculate_job_quote, get_pricing_settings
 from app.services.queue_worker import get_queue_metrics_for_job
@@ -400,11 +404,19 @@ def get_page_preview(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page not found.")
 
     path_str = page.adjusted_preview_path if version == "adjusted" else page.original_preview_path
-    if not path_str or not Path(path_str).exists():
+    if not path_str:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview image unavailable.")
 
+    target_path = Path(path_str)
+    if not target_path.exists():
+        # Lazily render pages beyond the eager startup batch on first view
+        pdf_candidate = Path((job.adjusted_pdf_path if version == "adjusted" else job.working_pdf_path) or "")
+        if not pdf_candidate.exists():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview image unavailable.")
+        render_single_page_preview(pdf_candidate, page.page_number, target_path)
+
     return FileResponse(
-        path=path_str,
+        path=str(target_path),
         media_type="image/png",
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
