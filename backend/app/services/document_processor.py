@@ -352,13 +352,24 @@ def _save_preview_png(bgr: np.ndarray, dest_path: Path, max_dim: int = 1150) -> 
     cv2.imwrite(str(dest_path), out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
 
 
+def _render_capped_pixmap(page: fitz.Page, target_dpi: float, max_dim: int) -> Tuple[fitz.Pixmap, float]:
+    """Render a PDF page capping its longest dimension to `max_dim` px to avoid memory spikes."""
+    rect = page.rect
+    longest_pt = max(float(rect.width), float(rect.height), 1.0)
+    scale = min(target_dpi / 72.0, max_dim / longest_pt)
+    eff_dpi = max(24.0, scale * 72.0)
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    return pix, eff_dpi
+
+
 def render_single_page_preview(pdf_path: Path, page_number: int, dest_path: Path, dpi: int = 110) -> Path:
     """Render and cache a single 1-based page preview PNG on demand."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     with fitz.open(str(pdf_path)) as doc:
         idx = max(0, min(page_number - 1, doc.page_count - 1))
-        pix = doc[idx].get_pixmap(dpi=dpi, alpha=False)
+        pix, _ = _render_capped_pixmap(doc[idx], dpi, 1300)
         _save_preview_png(_pixmap_to_bgr(pix), dest_path)
+    fitz.TOOLS.store_shrink(100)
     return dest_path
 
 
@@ -410,11 +421,11 @@ def process_document_pages(
 
                 # Eagerly render only the first few pages; later pages render lazily on preview request
                 if page_num <= eager_preview_pages:
-                    orig_pix = page.get_pixmap(dpi=110, alpha=False)
+                    orig_pix, _ = _render_capped_pixmap(page, 110, 1300)
                     orig_bgr = _pixmap_to_bgr(orig_pix)
                     _save_preview_png(orig_bgr, orig_preview_file)
                     if auto_rot != 0:
-                        adj_pix = adj_page.get_pixmap(dpi=110, alpha=False)
+                        adj_pix, _ = _render_capped_pixmap(adj_page, 110, 1300)
                         adj_bgr = _pixmap_to_bgr(adj_pix)
                         _save_preview_png(adj_bgr, adj_preview_file)
                         margin_warn = _analyze_margins(adj_bgr)
@@ -427,8 +438,8 @@ def process_document_pages(
                 rect = adj_page.rect
                 rec_orient = "landscape" if rect.width > rect.height else "portrait"
             else:
-                # Render preview at 110 DPI for blank check & fast geometric probe
-                orig_pix = page.get_pixmap(dpi=110, alpha=False)
+                # Render preview at capped 110 DPI for blank check & fast geometric probe
+                orig_pix, _ = _render_capped_pixmap(page, 110, 1300)
                 orig_bgr = _pixmap_to_bgr(orig_pix)
                 _save_preview_png(orig_bgr, orig_preview_file)
 
@@ -450,7 +461,7 @@ def process_document_pages(
                 needs_geom = probe_persp or probe_rot != 0 or abs(probe_skew) >= 0.6
 
                 if needs_geom:
-                    hi_pix = page.get_pixmap(dpi=200, alpha=False)
+                    hi_pix, hi_dpi = _render_capped_pixmap(page, 200, 2300)
                     proc_bgr = _pixmap_to_bgr(hi_pix)
 
                     if probe_persp:
@@ -485,8 +496,8 @@ def process_document_pages(
 
                     if differs:
                         h_px, w_px = proc_bgr.shape[:2]
-                        pt_w = max(72.0, w_px * 72.0 / 200.0)
-                        pt_h = max(72.0, h_px * 72.0 / 200.0)
+                        pt_w = max(72.0, w_px * 72.0 / hi_dpi)
+                        pt_h = max(72.0, h_px * 72.0 / hi_dpi)
                         adj_page = adj_doc.new_page(width=pt_w, height=pt_h)
                         ok, encoded = cv2.imencode(".png", proc_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
                         if ok:
@@ -529,6 +540,7 @@ def process_document_pages(
                     adjusted_preview_path=str(adj_preview_file),
                 )
             )
+            fitz.TOOLS.store_shrink(100)
 
         if any_alignment_changes:
             adj_doc.save(str(adjusted_pdf_path), deflate=False, garbage=0)

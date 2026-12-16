@@ -82,7 +82,28 @@ def _find_soffice() -> Optional[str]:
     return None
 
 
+def _is_low_memory_container() -> bool:
+    """Detect memory-constrained containers (e.g. 512MB Render free tier) to avoid LibreOffice OOM kills."""
+    for cgroup_file in (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        try:
+            if cgroup_file.exists():
+                raw = cgroup_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    limit_mb = int(raw) / (1024 * 1024)
+                    if 64 <= limit_mb <= 850:
+                        return True
+        except Exception:
+            pass
+    return False
+
+
 def _convert_office_with_libreoffice(input_path: Path, out_dir: Path) -> Optional[Path]:
+    if _is_low_memory_container():
+        logger.info("Low-memory container detected; using lightweight Python Office converter for %s.", input_path.name)
+        return None
     soffice = _find_soffice()
     if not soffice:
         return None
@@ -272,6 +293,11 @@ def validate_and_convert_to_pdf(
     if extension in {"jpg", "jpeg", "png"}:
         try:
             with Image.open(input_path) as raw_img:
+                if extension in {"jpg", "jpeg"}:
+                    try:
+                        raw_img.draft("RGB", (2400, 2400))
+                    except Exception:
+                        pass
                 # Apply EXIF orientation tag safely without altering content
                 img = ImageOps.exif_transpose(raw_img)
                 if img.mode in ("RGBA", "LA", "P"):
@@ -364,11 +390,13 @@ def merge_pdfs(pdf_paths: List[Path], merged_output: Path) -> Path:
     if len(pdf_paths) == 1:
         shutil.copy2(pdf_paths[0], merged_output)
         return merged_output
-    writer = PdfWriter()
-    for p in pdf_paths:
-        reader = PdfReader(str(p))
-        for page in reader.pages:
-            writer.add_page(page)
-    with open(merged_output, "wb") as f:
-        writer.write(f)
+    merged = fitz.open()
+    try:
+        for p in pdf_paths:
+            with fitz.open(str(p)) as part:
+                merged.insert_pdf(part)
+            fitz.TOOLS.store_shrink(100)
+        merged.save(str(merged_output), deflate=False, garbage=0)
+    finally:
+        merged.close()
     return merged_output

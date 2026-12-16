@@ -190,7 +190,11 @@ export function uploadDocumentsCancelable(
           }
         }
       } catch {
-        reject(new ApiError('Unexpected server response during upload.', xhr.status));
+        const fallbackMsg =
+          xhr.status >= 500
+            ? `Server is temporarily busy or ran out of memory processing this file (HTTP ${xhr.status}). Please retry or try a smaller PDF.`
+            : 'Unexpected server response during upload.';
+        reject(new ApiError(fallbackMsg, xhr.status));
       }
     };
 

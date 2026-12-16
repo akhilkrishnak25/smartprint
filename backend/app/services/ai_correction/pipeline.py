@@ -185,9 +185,13 @@ def _process_pages_worker(
                 )
                 continue
 
-            # Render at 175 DPI when enhancement/raster correction applies, 120 DPI otherwise
-            dpi = 175 if not has_vector_text or enhancement_mode != "original" else 120
-            hi_pix = page.get_pixmap(dpi=dpi, alpha=False)
+            # Render at capped 175 DPI when enhancement/raster correction applies, 120 DPI otherwise
+            target_dpi = 175.0 if not has_vector_text or enhancement_mode != "original" else 120.0
+            rect = page.rect
+            longest_pt = max(float(rect.width), float(rect.height), 1.0)
+            scale = min(target_dpi / 72.0, 2200.0 / longest_pt)
+            dpi = max(24.0, scale * 72.0)
+            hi_pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
             raw_bgr = _clamp_image_size(_pixmap_to_bgr(hi_pix))
 
             corr = correct_document_image(
@@ -284,6 +288,7 @@ def _process_pages_worker(
                     "ocr": ocr_dict,
                 }
             )
+            fitz.TOOLS.store_shrink(100)
 
         if any_changes:
             adj_doc.save(str(adjusted_pdf_path), deflate=False, garbage=0)
