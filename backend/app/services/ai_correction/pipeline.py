@@ -185,49 +185,121 @@ def _process_pages_worker(
                 )
                 continue
 
-            # Render at capped 175 DPI when enhancement/raster correction applies, 120 DPI otherwise
-            target_dpi = 175.0 if not has_vector_text or enhancement_mode != "original" else 120.0
+            # Render at capped 150 DPI when enhancement/raster correction applies, 110 DPI otherwise
+            target_dpi = 150.0 if not has_vector_text or enhancement_mode != "original" else 110.0
             rect = page.rect
             longest_pt = max(float(rect.width), float(rect.height), 1.0)
-            scale = min(target_dpi / 72.0, 2200.0 / longest_pt)
+            scale = min(target_dpi / 72.0, 1800.0 / longest_pt)
             dpi = max(24.0, scale * 72.0)
-            hi_pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-            raw_bgr = _clamp_image_size(_pixmap_to_bgr(hi_pix))
 
-            corr = correct_document_image(
-                raw_bgr,
-                auto_detect_edges=auto_detect_edges and not has_vector_text,
-                auto_crop=auto_crop and not has_vector_text,
-                auto_straighten=auto_straighten and not has_vector_text,
-                fix_orientation=not has_vector_text,
-            )
+            geom_flags = {
+                "edges": bool(auto_detect_edges and not has_vector_text),
+                "crop": bool(auto_crop and not has_vector_text),
+                "straighten": bool(auto_straighten and not has_vector_text),
+                "dpi": round(dpi, 2),
+            }
+            geom_meta_path = previews_dir / f"page_{page_num}_geom.json"
+            geom_img_path = previews_dir / f"page_{page_num}_geom.jpg"
+            cached_meta = None
+            cached_geom_bgr = None
+            if geom_meta_path.exists() and geom_img_path.exists():
+                try:
+                    m = json.loads(geom_meta_path.read_text(encoding="utf-8"))
+                    if m.get("flags") == geom_flags:
+                        cached_geom_bgr = cv2.imread(str(geom_img_path))
+                        if cached_geom_bgr is not None:
+                            cached_meta = m
+                except Exception:
+                    cached_meta = None
+
+            if cached_meta is not None and cached_geom_bgr is not None:
+                corr_image = cached_geom_bgr
+                edge_detected = bool(cached_meta["edge_detected"])
+                edge_method = str(cached_meta["edge_method"])
+                edge_confidence = float(cached_meta["edge_confidence"])
+                fallback_reason = cached_meta.get("fallback_reason")
+                corners = cached_meta.get("corners")
+                normalized_corners = cached_meta.get("normalized_corners")
+                cropped = bool(cached_meta["cropped"])
+                perspective_applied = bool(cached_meta["perspective_applied"])
+                deskew_angle_deg = float(cached_meta["deskew_angle_deg"])
+                rotation_deg = int(cached_meta["rotation_deg"])
+                corr_notes = list(cached_meta.get("notes", []))
+            else:
+                hi_pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                raw_bgr = _clamp_image_size(_pixmap_to_bgr(hi_pix))
+
+                corr = correct_document_image(
+                    raw_bgr,
+                    auto_detect_edges=auto_detect_edges and not has_vector_text,
+                    auto_crop=auto_crop and not has_vector_text,
+                    auto_straighten=auto_straighten and not has_vector_text,
+                    fix_orientation=not has_vector_text,
+                )
+                corr_image = corr.image
+                edge_detected = corr.edge_result.detected
+                edge_method = corr.edge_result.method
+                edge_confidence = corr.edge_result.confidence
+                fallback_reason = corr.edge_result.fallback_reason
+                corners = corr.edge_result.corners
+                normalized_corners = corr.edge_result.normalized_corners
+                cropped = corr.cropped
+                perspective_applied = corr.perspective_applied
+                deskew_angle_deg = corr.deskew_angle_deg
+                rotation_deg = corr.rotation_deg
+                corr_notes = corr.notes
+
+                # Save edge-overlay preview image in previews_dir if edges were detected
+                if edge_detected and corners:
+                    overlay = draw_edge_overlay(raw_bgr, corners)
+                    overlay_prev = _clamp_image_size(overlay, max_pixels=700_000)
+                    overlay_path = previews_dir / f"page_{page_num}_edges.png"
+                    cv2.imwrite(str(overlay_path), overlay_prev, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+
+                # Cache aligned geometry so switching enhancement modes is near-instant
+                try:
+                    cv2.imwrite(str(geom_img_path), corr_image, [cv2.IMWRITE_JPEG_QUALITY, 94])
+                    geom_meta_path.write_text(
+                        json.dumps(
+                            {
+                                "flags": geom_flags,
+                                "edge_detected": edge_detected,
+                                "edge_method": edge_method,
+                                "edge_confidence": edge_confidence,
+                                "fallback_reason": fallback_reason,
+                                "corners": corners,
+                                "normalized_corners": normalized_corners,
+                                "cropped": cropped,
+                                "perspective_applied": perspective_applied,
+                                "deskew_angle_deg": deskew_angle_deg,
+                                "rotation_deg": rotation_deg,
+                                "notes": corr_notes,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
 
             if auto_detect_edges and not has_vector_text:
-                if corr.edge_result.detected:
+                if edge_detected:
                     edges_detected += 1
                 else:
                     edges_failed += 1
 
-            if corr.cropped:
+            if cropped:
                 any_crop = True
-            if corr.perspective_applied:
+            if perspective_applied:
                 any_perspective = True
-            if abs(corr.deskew_angle_deg) >= 0.5:
+            if abs(deskew_angle_deg) >= 0.5:
                 any_deskew = True
 
-            enhanced_bgr = enhance_document_image(corr.image, mode=enhancement_mode)
-            geom_changed = corr.cropped or corr.perspective_applied or abs(corr.deskew_angle_deg) >= 0.5 or corr.rotation_deg != 0
+            enhanced_bgr = enhance_document_image(corr_image, mode=enhancement_mode)
+            geom_changed = cropped or perspective_applied or abs(deskew_angle_deg) >= 0.5 or rotation_deg != 0
             enh_changed = enhancement_mode != "original"
             page_changed = geom_changed or enh_changed
             if page_changed:
                 any_changes = True
-
-            # Save edge-overlay preview image in previews_dir if edges were detected
-            if corr.edge_result.detected and corr.edge_result.corners:
-                overlay = draw_edge_overlay(raw_bgr, corr.edge_result.corners)
-                overlay_prev = _clamp_image_size(overlay, max_pixels=1_200_000)
-                overlay_path = previews_dir / f"page_{page_num}_edges.png"
-                cv2.imwrite(str(overlay_path), overlay_prev, [cv2.IMWRITE_PNG_COMPRESSION, 1])
 
             adj_prev_path = previews_dir / f"page_{page_num}_adj.png"
             orig_prev_path = previews_dir / f"page_{page_num}_orig.png"
@@ -246,7 +318,7 @@ def _process_pages_worker(
                     adj_page.insert_image(fitz.Rect(0, 0, pt_w, pt_h), stream=encoded.tobytes())
                 else:
                     adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
-                prev_bgr = _clamp_image_size(enhanced_bgr, max_pixels=1_200_000)
+                prev_bgr = _clamp_image_size(enhanced_bgr, max_pixels=700_000)
                 cv2.imwrite(str(adj_prev_path), prev_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
             else:
                 adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
@@ -255,7 +327,8 @@ def _process_pages_worker(
                     shutil.copy2(orig_prev_path, adj_prev_path)
                 else:
                     adj_pix = adj_page.get_pixmap(dpi=110, alpha=False)
-                    cv2.imwrite(str(adj_prev_path), _pixmap_to_bgr(adj_pix), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                    prev_bgr = _clamp_image_size(_pixmap_to_bgr(adj_pix), max_pixels=700_000)
+                    cv2.imwrite(str(adj_prev_path), prev_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
 
             ocr_dict: Optional[Dict[str, Any]] = None
             if run_ocr:
@@ -272,19 +345,19 @@ def _process_pages_worker(
                 {
                     "page_id": page_id,
                     "page_number": page_num,
-                    "edge_detected": corr.edge_result.detected,
-                    "edge_method": corr.edge_result.method,
-                    "edge_confidence": corr.edge_result.confidence,
-                    "fallback_reason": corr.edge_result.fallback_reason,
-                    "corners": corr.edge_result.corners,
-                    "normalized_corners": corr.edge_result.normalized_corners,
-                    "cropped": corr.cropped,
-                    "perspective_applied": corr.perspective_applied,
-                    "deskew_angle_deg": corr.deskew_angle_deg,
-                    "rotation_deg": corr.rotation_deg,
+                    "edge_detected": edge_detected,
+                    "edge_method": edge_method,
+                    "edge_confidence": edge_confidence,
+                    "fallback_reason": fallback_reason,
+                    "corners": corners,
+                    "normalized_corners": normalized_corners,
+                    "cropped": cropped,
+                    "perspective_applied": perspective_applied,
+                    "deskew_angle_deg": deskew_angle_deg,
+                    "rotation_deg": rotation_deg,
                     "enhancement_mode": enhancement_mode,
                     "differs_from_original": page_changed,
-                    "notes": corr.notes + ([f"Applied {enhancement_mode} enhancement"] if enh_changed else []),
+                    "notes": corr_notes + ([f"Applied {enhancement_mode} enhancement"] if enh_changed else []),
                     "ocr": ocr_dict,
                 }
             )

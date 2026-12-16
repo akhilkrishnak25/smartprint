@@ -341,7 +341,7 @@ def _analyze_vector_margins(page: fitz.Page) -> Optional[str]:
     return None
 
 
-def _save_preview_png(bgr: np.ndarray, dest_path: Path, max_dim: int = 1150) -> None:
+def _save_preview_png(bgr: np.ndarray, dest_path: Path, max_dim: int = 950) -> None:
     """Write a fast, crisp PNG preview without expensive multi-pass zlib overhead."""
     h, w = bgr.shape[:2]
     longest = max(h, w)
@@ -637,5 +637,6 @@ def build_print_ready_pdf(
     finally:
         src_doc.close()
         out_doc.close()
+        fitz.TOOLS.store_shrink(100)
 
     return output_pdf_path

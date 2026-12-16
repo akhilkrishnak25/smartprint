@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -128,8 +129,9 @@ def configure_tesseract_cmd() -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=1)
 def check_ocr_availability() -> Dict[str, Any]:
-    """Report OCR and spellcheck engine availability without throwing."""
+    """Report OCR and spellcheck engine availability without throwing (cached per process)."""
     tess_cmd = configure_tesseract_cmd()
     tess_version = None
     if tess_cmd:

@@ -67,7 +67,7 @@ def enhance_document_image(bgr: np.ndarray, mode: str = "auto_enhance") -> np.nd
         norm = _normalize_illumination_gray(gray, strength=0.75)
         clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
         contrasted = clahe.apply(norm)
-        denoised = cv2.bilateralFilter(contrasted, 5, 35, 35)
+        denoised = cv2.GaussianBlur(contrasted, (3, 3), 0)
         sharp = _unsharp_mask(denoised, sigma=1.0, amount=0.55)
         return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
 
@@ -99,7 +99,6 @@ def enhance_document_image(bgr: np.ndarray, mode: str = "auto_enhance") -> np.nd
         l_stretched = np.clip((l_clahe.astype(np.float32) - 10.0) * (255.0 / 232.0), 0, 255).astype(np.uint8)
         merged = cv2.merge((l_stretched, a_ch, b_ch))
         out = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
-        out = cv2.bilateralFilter(out, 5, 30, 30)
         return _unsharp_mask(out, sigma=1.0, amount=0.85)
 
     # Default: "auto_enhance"
@@ -110,5 +109,4 @@ def enhance_document_image(bgr: np.ndarray, mode: str = "auto_enhance") -> np.nd
     l_clahe = clahe.apply(l_norm)
     merged = cv2.merge((l_clahe, a_ch, b_ch))
     out = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
-    out = cv2.bilateralFilter(out, 5, 35, 35)
     return _unsharp_mask(out, sigma=1.0, amount=0.55)

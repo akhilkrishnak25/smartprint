@@ -156,7 +156,7 @@ def detect_document_edges(
         )
 
     # Downscale for consistent speed and noise robustness, then scale corners back
-    max_dim = 1000.0
+    max_dim = 720.0
     scale = min(1.0, max_dim / float(max(orig_w, orig_h)))
     if scale < 1.0:
         proc = cv2.resize(bgr, (int(round(orig_w * scale)), int(round(orig_h * scale))), interpolation=cv2.INTER_AREA)
@@ -184,7 +184,7 @@ def detect_document_edges(
     norm_gray = cv2.divide(gray, np.maximum(bg, 1), scale=220)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     enhanced_gray = clahe.apply(norm_gray)
-    smooth = cv2.bilateralFilter(enhanced_gray, 7, 50, 50)
+    smooth = cv2.GaussianBlur(enhanced_gray, (5, 5), 0)
     raw_blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
     morph_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))

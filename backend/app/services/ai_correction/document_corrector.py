@@ -80,23 +80,9 @@ def apply_perspective_crop(bgr: np.ndarray, corners: List[List[float]]) -> np.nd
 
 def detect_raster_orientation(bgr: np.ndarray) -> int:
     """
-    Detect 90/180/270 clockwise rotation needed for scanned pages.
-    Tries Tesseract OSD if available and falls back to projection-variance heuristics.
+    Fast CPU-only 90-degree orientation detection for scanned pages using
+    horizontal vs vertical text-line projection variance.
     """
-    try:
-        import pytesseract
-        from app.services.ai_correction.ocr_corrector import configure_tesseract_cmd
-
-        if configure_tesseract_cmd():
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            osd = pytesseract.image_to_osd(rgb, output_type=pytesseract.Output.DICT, timeout=6)
-            rotate_val = int(osd.get("rotate", 0) or 0)
-            conf = float(osd.get("orientation_conf", 0.0) or 0.0)
-            if rotate_val in (90, 180, 270) and conf >= 2.5:
-                return rotate_val
-    except Exception:
-        pass
-
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if len(bgr.shape) == 3 else bgr
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     if np.count_nonzero(binary) < binary.size * 0.004:
@@ -127,8 +113,12 @@ def rotate_90_cw(bgr: np.ndarray, deg_cw: int) -> np.ndarray:
 def detect_skew_angle(bgr: np.ndarray, max_angle: float = 15.0) -> float:
     """Detect small tilt angle in [-max_angle, +max_angle] degrees via Hough line consensus."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if len(bgr.shape) == 3 else bgr
-    edges = cv2.Canny(gray, 50, 150, apertureSize=3)
     h, w = gray.shape
+    scale = min(1.0, 720.0 / float(max(h, w, 1)))
+    if scale < 1.0:
+        gray = cv2.resize(gray, (max(64, int(w * scale)), max(64, int(h * scale))), interpolation=cv2.INTER_AREA)
+        h, w = gray.shape
+    edges = cv2.Canny(gray, 50, 150, apertureSize=3)
     min_len = max(35, int(min(h, w) * 0.10))
     lines = cv2.HoughLinesP(edges, 1, np.pi / 360.0, threshold=70, minLineLength=min_len, maxLineGap=20)
     if lines is None or len(lines) < 3:
