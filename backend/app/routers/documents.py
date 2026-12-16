@@ -409,11 +409,17 @@ def get_page_preview(
 
     target_path = Path(path_str)
     if not target_path.exists():
-        # Lazily render pages beyond the eager startup batch on first view
-        pdf_candidate = Path((job.adjusted_pdf_path if version == "adjusted" else job.working_pdf_path) or "")
-        if not pdf_candidate.exists():
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview image unavailable.")
-        render_single_page_preview(pdf_candidate, page.page_number, target_path)
+        # If adjusted preview hasn't been written yet and page is unmodified, reuse original preview if present
+        if version == "adjusted" and not page.differs_from_original and page.original_preview_path:
+            orig_path = Path(page.original_preview_path)
+            if orig_path.exists():
+                target_path = orig_path
+        if not target_path.exists():
+            # Lazily render pages beyond the eager startup batch on first view
+            pdf_candidate = Path((job.adjusted_pdf_path if version == "adjusted" else job.working_pdf_path) or "")
+            if not pdf_candidate.exists():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview image unavailable.")
+            render_single_page_preview(pdf_candidate, page.page_number, target_path)
 
     return FileResponse(
         path=str(target_path),

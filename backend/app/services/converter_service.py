@@ -295,7 +295,7 @@ def validate_and_convert_to_pdf(
             with Image.open(input_path) as raw_img:
                 if extension in {"jpg", "jpeg"}:
                     try:
-                        raw_img.draft("RGB", (2400, 2400))
+                        raw_img.draft("RGB", (1800, 1800))
                     except Exception:
                         pass
                 # Apply EXIF orientation tag safely without altering content
@@ -311,14 +311,14 @@ def validate_and_convert_to_pdf(
                 else:
                     rgb_img = img
 
-                # Cap oversized phone camera photos (>2400px) to ~220+ DPI A4 ceiling for fast processing
-                max_dim = 2400
+                # Cap oversized phone camera photos (>1800px) for <2s upload preparation on cloud CPU
+                max_dim = 1800
                 w_px, h_px = rgb_img.size
                 if max(w_px, h_px) > max_dim:
                     scale = max_dim / float(max(w_px, h_px))
                     rgb_img = rgb_img.resize(
                         (max(64, int(round(w_px * scale))), max(64, int(round(h_px * scale)))),
-                        Image.Resampling.LANCZOS,
+                        Image.Resampling.BILINEAR,
                     )
 
                 # Embed image cleanly into a PDF page sized to its aspect ratio at 150 DPI equivalent
@@ -329,10 +329,10 @@ def validate_and_convert_to_pdf(
                 pt_h = max(72.0, rgb_img.height * 72.0 / dpi_y)
 
                 buf = io.BytesIO()
-                if extension == "png" and max(rgb_img.size) <= 1600:
+                if extension == "png" and max(rgb_img.size) <= 1400:
                     rgb_img.save(buf, format="PNG", compress_level=1)
                 else:
-                    rgb_img.save(buf, format="JPEG", quality=92)
+                    rgb_img.save(buf, format="JPEG", quality=90)
 
                 doc = fitz.open()
                 page = doc.new_page(width=pt_w, height=pt_h)

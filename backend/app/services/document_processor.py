@@ -341,7 +341,7 @@ def _analyze_vector_margins(page: fitz.Page) -> Optional[str]:
     return None
 
 
-def _save_preview_png(bgr: np.ndarray, dest_path: Path, max_dim: int = 950) -> None:
+def _save_preview_png(bgr: np.ndarray, dest_path: Path, max_dim: int = 850) -> None:
     """Write a fast, crisp PNG preview without expensive multi-pass zlib overhead."""
     h, w = bgr.shape[:2]
     longest = max(h, w)
@@ -362,12 +362,12 @@ def _render_capped_pixmap(page: fitz.Page, target_dpi: float, max_dim: int) -> T
     return pix, eff_dpi
 
 
-def render_single_page_preview(pdf_path: Path, page_number: int, dest_path: Path, dpi: int = 110) -> Path:
+def render_single_page_preview(pdf_path: Path, page_number: int, dest_path: Path, dpi: int = 96) -> Path:
     """Render and cache a single 1-based page preview PNG on demand."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     with fitz.open(str(pdf_path)) as doc:
         idx = max(0, min(page_number - 1, doc.page_count - 1))
-        pix, _ = _render_capped_pixmap(doc[idx], dpi, 1300)
+        pix, _ = _render_capped_pixmap(doc[idx], dpi, 950)
         _save_preview_png(_pixmap_to_bgr(pix), dest_path)
     fitz.TOOLS.store_shrink(100)
     return dest_path
@@ -378,11 +378,13 @@ def process_document_pages(
     adjusted_pdf_path: Path,
     previews_dir: Path,
     *,
-    eager_preview_pages: int = 3,
+    eager_preview_pages: int = 1,
 ) -> Tuple[List[PageAnalysisResult], bool, bool, str]:
     """
-    Analyze and geometrically align each page without altering any text, numbers,
-    QR codes, barcodes, signatures, or images. Preserves vector PDF content wherever possible.
+    Fast upload-time document inspection & page preparation (<2-3s):
+    - Preserves original PDF & checks blank pages and lossless vector orientation.
+    - Eagerly renders Page 1 preview for instant display; subsequent pages render on demand.
+    - Heavy raster perspective/deskew/enhancement runs via the dedicated AI Correction pipeline.
     """
     previews_dir.mkdir(parents=True, exist_ok=True)
     adjusted_pdf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -419,13 +421,12 @@ def process_document_pages(
                     any_alignment_changes = True
                     notes.append(f"Adjusted orientation by {auto_rot}° (vector text preserved)")
 
-                # Eagerly render only the first few pages; later pages render lazily on preview request
                 if page_num <= eager_preview_pages:
-                    orig_pix, _ = _render_capped_pixmap(page, 110, 1300)
+                    orig_pix, _ = _render_capped_pixmap(page, 96, 950)
                     orig_bgr = _pixmap_to_bgr(orig_pix)
                     _save_preview_png(orig_bgr, orig_preview_file)
                     if auto_rot != 0:
-                        adj_pix, _ = _render_capped_pixmap(adj_page, 110, 1300)
+                        adj_pix, _ = _render_capped_pixmap(adj_page, 96, 950)
                         adj_bgr = _pixmap_to_bgr(adj_pix)
                         _save_preview_png(adj_bgr, adj_preview_file)
                         margin_warn = _analyze_margins(adj_bgr)
@@ -438,84 +439,25 @@ def process_document_pages(
                 rect = adj_page.rect
                 rec_orient = "landscape" if rect.width > rect.height else "portrait"
             else:
-                # Render preview at capped 110 DPI for blank check & fast geometric probe
-                orig_pix, _ = _render_capped_pixmap(page, 110, 1300)
-                orig_bgr = _pixmap_to_bgr(orig_pix)
-                _save_preview_png(orig_bgr, orig_preview_file)
+                # Lightweight blank-page probe; only render 96 DPI preview for eager pages (Page 1)
+                if page_num <= eager_preview_pages:
+                    orig_pix, _ = _render_capped_pixmap(page, 96, 950)
+                    orig_bgr = _pixmap_to_bgr(orig_pix)
+                    _save_preview_png(orig_bgr, orig_preview_file)
+                    shutil.copy2(orig_preview_file, adj_preview_file)
+                    is_blank, blank_conf = _detect_blank_page(orig_bgr)
+                    margin_warn = _analyze_margins(orig_bgr)
+                else:
+                    probe_pix, _ = _render_capped_pixmap(page, 48, 450)
+                    probe_bgr = _pixmap_to_bgr(probe_pix)
+                    is_blank, blank_conf = _detect_blank_page(probe_bgr)
+                    margin_warn = None
 
-                is_blank, blank_conf = _detect_blank_page(orig_bgr)
                 if is_blank:
                     any_blank_pages = True
 
-                probe_bgr = orig_bgr
-                probe_persp = False
-                probe_rot = 0
-                probe_skew = 0.0
-                if not is_blank:
-                    probe_bgr, probe_persp = _try_perspective_correction(probe_bgr)
-                    probe_rot = _detect_raster_90_rotation(probe_bgr)
-                    if probe_rot != 0:
-                        probe_bgr = _rotate_90_cv(probe_bgr, probe_rot)
-                    probe_skew = _detect_skew_angle(probe_bgr)
-
-                needs_geom = probe_persp or probe_rot != 0 or abs(probe_skew) >= 0.6
-
-                if needs_geom:
-                    hi_pix, hi_dpi = _render_capped_pixmap(page, 200, 2300)
-                    proc_bgr = _pixmap_to_bgr(hi_pix)
-
-                    if probe_persp:
-                        proc_bgr, perspective_applied = _try_perspective_correction(proc_bgr)
-                        if perspective_applied:
-                            differs = True
-                            any_alignment_changes = True
-                            notes.append("Applied perspective boundary alignment")
-                        auto_rot = _detect_raster_90_rotation(proc_bgr)
-                        if auto_rot != 0:
-                            proc_bgr = _rotate_90_cv(proc_bgr, auto_rot)
-                            differs = True
-                            any_alignment_changes = True
-                            notes.append(f"Rotated {auto_rot}° to upright orientation")
-                        skew_angle = _detect_skew_angle(proc_bgr)
-                    else:
-                        auto_rot = probe_rot
-                        if auto_rot != 0:
-                            proc_bgr = _rotate_90_cv(proc_bgr, auto_rot)
-                            differs = True
-                            any_alignment_changes = True
-                            notes.append(f"Rotated {auto_rot}° to upright orientation")
-                        skew_angle = probe_skew
-
-                    if abs(skew_angle) >= 0.6:
-                        proc_bgr = _rotate_expanded_no_crop(proc_bgr, skew_angle)
-                        differs = True
-                        any_alignment_changes = True
-                        notes.append(f"Deskewed {skew_angle:+.1f}° without cropping")
-
-                    margin_warn = _analyze_margins(proc_bgr)
-
-                    if differs:
-                        h_px, w_px = proc_bgr.shape[:2]
-                        pt_w = max(72.0, w_px * 72.0 / hi_dpi)
-                        pt_h = max(72.0, h_px * 72.0 / hi_dpi)
-                        adj_page = adj_doc.new_page(width=pt_w, height=pt_h)
-                        ok, encoded = cv2.imencode(".png", proc_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-                        if ok:
-                            adj_page.insert_image(fitz.Rect(0, 0, pt_w, pt_h), stream=encoded.tobytes())
-                        else:
-                            adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
-                            adj_page = adj_doc[-1]
-                        _save_preview_png(proc_bgr, adj_preview_file)
-                    else:
-                        adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
-                        adj_page = adj_doc[-1]
-                        shutil.copy2(orig_preview_file, adj_preview_file)
-                else:
-                    adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
-                    adj_page = adj_doc[-1]
-                    shutil.copy2(orig_preview_file, adj_preview_file)
-                    margin_warn = _analyze_margins(orig_bgr)
-
+                adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
+                adj_page = adj_doc[-1]
                 rect = adj_page.rect
                 rec_orient = "landscape" if rect.width > rect.height else "portrait"
 
