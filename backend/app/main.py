@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
 from app.database import SessionLocal, init_db
-from app.routers import admin, agent, ai_correction, documents, events, jobs, kiosk, payments, usb
+from app.routers import admin, agent, documents, events, jobs, kiosk, payments, usb
 from app.services.cleanup_service import run_cleanup_cycle
 from app.services.queue_worker import queue_worker_loop, recover_interrupted_jobs
 from app.services.seed_service import ensure_default_settings
@@ -133,7 +133,6 @@ def create_app() -> FastAPI:
             path.startswith("/api/documents")
             or path.startswith("/api/payments")
             or path.startswith("/api/usb")
-            or path.startswith("/api/ai-correction")
         ):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
             response.headers["Pragma"] = "no-cache"
@@ -142,7 +141,6 @@ def create_app() -> FastAPI:
     app.include_router(kiosk.router)
     app.include_router(usb.router)
     app.include_router(documents.router)
-    app.include_router(ai_correction.router)
     app.include_router(jobs.router)
     app.include_router(payments.router)
     app.include_router(events.router)
