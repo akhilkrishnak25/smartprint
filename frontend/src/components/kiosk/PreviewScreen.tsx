@@ -11,13 +11,15 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  fetchCvJobState,
   fetchFinalPreviewPdfBlobUrl,
   fetchProtectedImageBlobUrl,
   rotateJobPage,
   updateJobPages,
 } from '../../api';
-import type { PrintJob } from '../../types';
+import type { CvJobState, PrintJob } from '../../types';
 import { Button, Card, Modal, StatusBadge, ToastBanner } from '../ui/Primitives';
+import { CvDocumentStudio } from './CvDocumentStudio';
 
 interface PreviewScreenProps {
   sessionId: string;
@@ -41,9 +43,32 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const [finalPdfUrl, setFinalPdfUrl] = useState<string | null>(null);
   const [confirmRemovePageId, setConfirmRemovePageId] = useState<number | null>(null);
+  const [cvState, setCvState] = useState<CvJobState | null>(null);
+  const [cvLoading, setCvLoading] = useState(false);
+  const [cvRevision, setCvRevision] = useState(0);
 
   const activePage = orderedPages[Math.min(activeIndex, Math.max(0, orderedPages.length - 1))];
   const version: 'adjusted' | 'original' = job.use_adjusted_version ? 'adjusted' : 'original';
+
+  useEffect(() => {
+    let cancelled = false;
+    setCvLoading(true);
+    fetchCvJobState(sessionId, job.id)
+      .then((res) => {
+        if (cancelled) return;
+        onJobUpdated(res.job);
+        setCvState(res.state);
+        setCvRevision((r) => r + 1);
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (!cancelled) setCvLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, job.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -107,7 +132,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
       created.forEach((u) => URL.revokeObjectURL(u));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, job.id, version, job.pages.length]);
+  }, [sessionId, job.id, version, job.pages.length, cvRevision]);
 
   const syncPages = async (
     selectedIds: number[],
@@ -182,6 +207,8 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
     }
   };
 
+  const activeCvPage =
+    cvState?.pages?.find((p) => p.page_id === activePage?.id || p.page_number === activePage?.page_number) || null;
   const blankPages = orderedPages.filter((p) => p.is_blank_detected);
   const selectedCount = orderedPages.filter((p) => p.is_selected).length;
 
@@ -249,6 +276,22 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
           message="Geometry/orientation was adjusted for cleaner alignment. Text, names, ID numbers, QR codes, and signatures are preserved unchanged. Switch to Original anytime."
         />
       )}
+
+      <CvDocumentStudio
+        sessionId={sessionId}
+        job={job}
+        activePage={activePage}
+        cvState={cvState}
+        activeCvPage={activeCvPage}
+        cvRevision={cvRevision}
+        loading={cvLoading}
+        onUpdated={(nextJob, nextCv) => {
+          onJobUpdated(nextJob);
+          setCvState(nextCv);
+          setCvRevision((r) => r + 1);
+        }}
+        onContinueToPrint={onContinue}
+      />
 
       {blankPages.length > 0 && !job.blank_pages_confirmed && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-blue-50/90 p-4 text-sm text-blue-950">

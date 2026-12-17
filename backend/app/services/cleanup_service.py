@@ -58,10 +58,23 @@ def cleanup_job_files(db: Session, job: PrintJob, reason: str = "retention_polic
                         pass
 
     if job.adjusted_pdf_path:
-        ai_state = Path(job.adjusted_pdf_path).parent / "ai_state.json"
-        if ai_state.exists() and ai_state.is_file():
+        adj_dir = Path(job.adjusted_pdf_path).parent
+        for extra_name in ("ai_state.json", "cv_state.json"):
+            extra_f = adj_dir / extra_name
+            if extra_f.exists() and extra_f.is_file():
+                try:
+                    extra_f.unlink()
+                except Exception:
+                    pass
+        for extra_f in adj_dir.glob("cv_*.png"):
             try:
-                ai_state.unlink()
+                extra_f.unlink()
+            except Exception:
+                pass
+    if job.working_pdf_path:
+        for extra_f in Path(job.working_pdf_path).parent.glob("cv_*.png"):
+            try:
+                extra_f.unlink()
             except Exception:
                 pass
 

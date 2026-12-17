@@ -220,3 +220,95 @@ export type KioskScreen =
   | 'success'
   | 'error';
 
+export type CvEnhancementMode =
+  | 'original'
+  | 'color_enhanced'
+  | 'grayscale'
+  | 'black_white';
+
+export interface CvQualityReport {
+  blur_variance: number;
+  is_blurry: boolean;
+  width_px: number;
+  height_px: number;
+  estimated_dpi: number;
+  is_low_resolution: boolean;
+  brightness_mean: number;
+  is_too_dark: boolean;
+  is_overexposed: boolean;
+  contrast_range: number;
+  is_low_contrast: boolean;
+  boundary_valid: boolean;
+  crop_edge_clipped: boolean;
+  overall_status: 'good' | 'warnings' | 'needs_review';
+  warnings: string[];
+}
+
+export interface CvPageState {
+  page_id: number;
+  page_number: number;
+  source_type: 'image' | 'scanned_pdf' | 'digital_pdf';
+  edge_detected: boolean;
+  confidence: number;
+  method: string;
+  corners_norm: number[][];
+  needs_manual_adjustment: boolean;
+  reason?: string | null;
+  cropped: boolean;
+  perspective_applied: boolean;
+  skew_angle_deg: number;
+  enhancement: {
+    mode: CvEnhancementMode;
+    brightness: number;
+    contrast: number;
+    denoise: boolean;
+    clahe: boolean;
+    sharpen: boolean;
+    normalize_background: boolean;
+  };
+  differs_from_original: boolean;
+  selected_output?: 'original' | 'opencv' | 'docres';
+  docres?: DocResPageMeta | null;
+  quality: CvQualityReport;
+  notes: string[];
+}
+
+export type DocResTask =
+  | 'deshadowing'
+  | 'dewarping'
+  | 'deblurring'
+  | 'appearance'
+  | 'binarization'
+  | 'end2end';
+
+export interface DocResCapabilities {
+  available: boolean;
+  torch_available: boolean;
+  device: string;
+  repo_present: boolean;
+  docres_weights_present: boolean;
+  mbd_weights_present: boolean;
+  sufficient_memory: boolean;
+  available_ram_gb: number;
+  repo_dir: string;
+  weights_dir: string;
+  supported_tasks: string[];
+  fallback_mode: string;
+  reason?: string | null;
+}
+
+export interface DocResPageMeta {
+  task: DocResTask;
+  executed_engine: 'docres' | 'opencv_fallback';
+  fallback_used: boolean;
+  device: string;
+  notes: string[];
+}
+
+export interface CvJobState {
+  job_id: string;
+  stage: string;
+  processing_time_ms: number;
+  pages: CvPageState[];
+}
+

@@ -1,0 +1,893 @@
+from __future__ import annotations
+
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Dict, List, Literal, Optional
+
+import cv2
+import numpy as np
+import pymupdf as fitz
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import PrintJob, PrintJobPage
+from app.routers.documents import serialize_job
+from app.services.cv_pipeline.auto_crop import auto_crop_document, crop_with_manual_corners
+from app.services.cv_pipeline.corner_detection import CornerDetectionResult, detect_document_corners
+from app.services.cv_pipeline.docres_service import (
+    DocResTask,
+    probe_docres_capabilities,
+    run_docres_enhancement,
+)
+from app.services.cv_pipeline.edge_detection import detect_document_edges, render_edge_overlay
+from app.services.cv_pipeline.image_enhancement import EnhancementMode, EnhancementOptions, enhance_document_image
+from app.services.cv_pipeline.pdf_processing import inspect_pdf_pages, render_pdf_page_image
+from app.services.cv_pipeline.perspective_correction import render_corner_overlay
+from app.services.cv_pipeline.print_ready_generator import PrintPageInput, build_cv_print_ready_pdf
+from app.services.cv_pipeline.quality_detection import QualityReport, assess_document_quality
+from app.services.session_service import require_kiosk_session, session_manager
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/cv", tags=["cv-processing"])
+
+
+# --- Request Schemas ---
+
+class CropAdjustRequest(BaseModel):
+    auto: bool = False
+    corners_norm: Optional[List[List[float]]] = Field(default=None, min_length=4, max_length=4)
+
+
+class EnhancePageRequest(BaseModel):
+    mode: EnhancementMode = "original"
+    brightness: int = Field(default=0, ge=-80, le=80)
+    contrast: float = Field(default=1.0, ge=0.5, le=2.0)
+    denoise: bool = False
+    clahe: bool = True
+    sharpen: bool = True
+    normalize_background: bool = True
+
+
+class DocResTaskRequest(BaseModel):
+    task: DocResTask = "appearance"
+
+
+class SelectOutputRequest(BaseModel):
+    choice: Literal["original", "opencv", "docres"]
+
+
+# --- Helpers ---
+
+def _get_job(db: Session, job_id: str, session_id: str) -> PrintJob:
+    job = db.query(PrintJob).filter(PrintJob.id == job_id, PrintJob.session_id == session_id).first()
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found for this session.")
+    if job.files_cleaned_up:
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Document temporary files have already been cleaned up.")
+    return job
+
+
+def _cv_dirs(session_id: str, job: PrintJob) -> Dict[str, Path]:
+    sess_dir = session_manager.get_session_dir(session_id)
+    work_dir = Path(job.working_pdf_path).parent if job.working_pdf_path else (sess_dir / "working" / job.id)
+    adj_dir = Path(job.adjusted_pdf_path).parent if job.adjusted_pdf_path else (sess_dir / "adjusted" / job.id)
+    prev_dir = sess_dir / "previews" / job.id
+    for d in (work_dir, adj_dir, prev_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    return {
+        "work": work_dir,
+        "adj": adj_dir,
+        "prev": prev_dir,
+        "state_file": adj_dir / "cv_state.json",
+    }
+
+
+def _load_state(state_file: Path) -> Optional[dict]:
+    if not state_file.exists():
+        return None
+    try:
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _save_state(state_file: Path, state: dict) -> None:
+    state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def _extract_source_bgr(working_pdf: Path, page_number: int) -> tuple[np.ndarray, bool]:
+    """
+    Extract exact embedded raster pixels when a PDF page wraps a single uploaded image;
+    otherwise render cleanly with PyMuPDF. Returns (bgr, is_digital_vector).
+    """
+    with fitz.open(str(working_pdf)) as doc:
+        idx = max(0, min(page_number - 1, doc.page_count - 1))
+        page = doc[idx]
+        words = page.get_text("words")
+        drawings = page.get_drawings()
+        is_digital = len(words) >= 3 or len(drawings) >= 5
+        imgs = page.get_images(full=True)
+        if not is_digital and len(imgs) == 1:
+            try:
+                xref = imgs[0][0]
+                info = doc.extract_image(xref)
+                raw_bytes = info.get("image")
+                if raw_bytes:
+                    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+                    decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if decoded is not None and decoded.size > 0:
+                        return decoded, False
+            except Exception:
+                pass
+    return render_pdf_page_image(working_pdf, page_number, dpi=180.0, max_dim=1800), is_digital
+
+
+def _save_png(bgr: np.ndarray, path: Path, max_dim: Optional[int] = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = bgr
+    if max_dim and max(bgr.shape[:2]) > max_dim:
+        h, w = bgr.shape[:2]
+        scale = float(max_dim) / float(max(h, w))
+        out = cv2.resize(
+            bgr,
+            (max(32, int(round(w * scale))), max(32, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    cv2.imwrite(str(path), out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+
+
+def _quality_to_dict(q: QualityReport) -> dict:
+    return {
+        "blur_variance": q.blur_variance,
+        "is_blurry": q.is_blurry,
+        "width_px": q.width_px,
+        "height_px": q.height_px,
+        "estimated_dpi": q.estimated_dpi,
+        "is_low_resolution": q.is_low_resolution,
+        "brightness_mean": q.brightness_mean,
+        "is_too_dark": q.is_too_dark,
+        "is_overexposed": q.is_overexposed,
+        "contrast_range": q.contrast_range,
+        "is_low_contrast": q.is_low_contrast,
+        "boundary_valid": q.boundary_valid,
+        "crop_edge_clipped": q.crop_edge_clipped,
+        "overall_status": q.overall_status,
+        "warnings": q.warnings,
+    }
+
+
+def _rebuild_adjusted_pdf(job: PrintJob, dirs: Dict[str, Path], state: dict) -> None:
+    """
+    Sync processed Stage 1 CV outputs directly into `job.adjusted_pdf_path`
+    so preview PDFs and downstream payment/printing always use the approved version.
+    """
+    if not job.working_pdf_path or not job.adjusted_pdf_path:
+        return
+    working_pdf = Path(job.working_pdf_path)
+    adjusted_pdf = Path(job.adjusted_pdf_path)
+    if not working_pdf.exists():
+        return
+
+    pages_by_num = {int(p["page_number"]): p for p in state.get("pages", [])}
+    ordered_pages = sorted(job.pages, key=lambda p: p.display_order)
+    inputs: List[PrintPageInput] = []
+
+    for db_page in ordered_pages:
+        p_meta = pages_by_num.get(db_page.page_number)
+        enh_path = dirs["adj"] / f"cv_enhanced_p{db_page.page_number}.png"
+        use_raster = (
+            bool(p_meta)
+            and p_meta.get("source_type") != "digital_pdf"
+            and p_meta.get("differs_from_original", False)
+            and enh_path.exists()
+        )
+        inputs.append(
+            PrintPageInput(
+                page_number=db_page.page_number,
+                user_rotation_deg=0,  # Final print & inspect modal apply db_page.user_rotation_deg
+                processed_image_path=enh_path if use_raster else None,
+            )
+        )
+
+    build_cv_print_ready_pdf(
+        source_pdf_path=working_pdf,
+        output_pdf_path=adjusted_pdf,
+        pages=inputs,
+        paper_size="A4",
+        scaling="fit",
+        orientation="auto",
+        color_mode="color",
+    )
+
+
+def _process_single_page_stage1(
+    page_db: PrintJobPage,
+    working_pdf: Path,
+    dirs: Dict[str, Path],
+    *,
+    is_digital_pdf: bool,
+    enh_opts: EnhancementOptions,
+    manual_corners_norm: Optional[List[List[float]]] = None,
+    force_no_crop: bool = False,
+) -> dict:
+    raw_path = dirs["work"] / f"cv_raw_p{page_db.page_number}.png"
+    edges_path = dirs["prev"] / f"cv_edges_p{page_db.page_number}.png"
+    corners_path = dirs["prev"] / f"cv_corners_p{page_db.page_number}.png"
+    cropped_path = dirs["adj"] / f"cv_cropped_p{page_db.page_number}.png"
+    enhanced_path = dirs["adj"] / f"cv_enhanced_p{page_db.page_number}.png"
+    orig_preview_path = Path(page_db.original_preview_path) if page_db.original_preview_path else (dirs["prev"] / f"page_{page_db.page_number}_orig.png")
+    adj_preview_path = Path(page_db.adjusted_preview_path) if page_db.adjusted_preview_path else (dirs["prev"] / f"page_{page_db.page_number}_adj.png")
+
+    if raw_path.exists():
+        raw_bgr = cv2.imread(str(raw_path), cv2.IMREAD_COLOR)
+        if raw_bgr is None:
+            raw_bgr, _ = _extract_source_bgr(working_pdf, page_db.page_number)
+            _save_png(raw_bgr, raw_path)
+    else:
+        raw_bgr, detected_digital = _extract_source_bgr(working_pdf, page_db.page_number)
+        if detected_digital:
+            is_digital_pdf = True
+        _save_png(raw_bgr, raw_path)
+
+    if not orig_preview_path.exists():
+        _save_png(raw_bgr, orig_preview_path, max_dim=850)
+
+    if is_digital_pdf:
+        # Never run destructive edge crop / perspective warp on native vector digital PDFs
+        _save_png(raw_bgr, edges_path, max_dim=850)
+        _save_png(raw_bgr, corners_path, max_dim=850)
+        _save_png(raw_bgr, cropped_path)
+        _save_png(raw_bgr, enhanced_path)
+        _save_png(raw_bgr, adj_preview_path, max_dim=850)
+        quality = assess_document_quality(raw_bgr, is_digital_pdf=True)
+        page_db.perspective_applied = False
+        page_db.differs_from_original = page_db.auto_rotation_deg != 0
+        page_db.processing_note = "Digital vector PDF preserved losslessly."
+        return {
+            "page_id": page_db.id,
+            "page_number": page_db.page_number,
+            "source_type": "digital_pdf",
+            "edge_detected": True,
+            "confidence": 1.0,
+            "method": "digital_vector_pdf",
+            "corners_norm": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            "needs_manual_adjustment": False,
+            "reason": None,
+            "cropped": False,
+            "perspective_applied": False,
+            "skew_angle_deg": 0.0,
+            "enhancement": {
+                "mode": "original",
+                "brightness": 0,
+                "contrast": 1.0,
+                "denoise": False,
+                "clahe": False,
+                "sharpen": False,
+                "normalize_background": False,
+            },
+            "differs_from_original": False,
+            "quality": _quality_to_dict(quality),
+            "notes": ["Digital PDF page: layout and vector text preserved without perspective warping."],
+        }
+
+    # Raster image or scanned PDF page -> full Stage 1 CV processing
+    maps = detect_document_edges(raw_bgr)
+    edge_vis = render_edge_overlay(raw_bgr, maps)
+    _save_png(edge_vis, edges_path, max_dim=900)
+
+    if force_no_crop:
+        c_res = CornerDetectionResult(
+            detected=False,
+            confidence=1.0,
+            corners_norm=[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            corners_px=[],
+            method="original_un_cropped",
+            needs_manual_adjustment=False,
+            area_ratio=1.0,
+        )
+        crop_res_img = raw_bgr.copy()
+        cropped_flag = False
+        persp_flag = False
+        skew = 0.0
+        corners_norm = c_res.corners_norm
+        conf = 1.0
+        method = "original_un_cropped"
+        needs_manual = False
+        reason = None
+        notes = ["Restored uncropped original geometry."]
+    elif manual_corners_norm is not None:
+        crop_res = crop_with_manual_corners(raw_bgr, manual_corners_norm)
+        c_res = CornerDetectionResult(
+            detected=True,
+            confidence=1.0,
+            corners_norm=crop_res.corners_norm,
+            corners_px=crop_res.corners_px,
+            method="manual_4corner",
+            needs_manual_adjustment=False,
+            area_ratio=1.0,
+        )
+        crop_res_img = crop_res.image
+        cropped_flag = crop_res.cropped
+        persp_flag = crop_res.perspective_applied
+        skew = crop_res.skew_angle_deg
+        corners_norm = crop_res.corners_norm
+        conf = 1.0
+        method = "manual_4corner"
+        needs_manual = False
+        reason = None
+        notes = ["Applied manual 4-corner perspective crop."]
+    else:
+        c_res = detect_document_corners(raw_bgr, maps=maps)
+        crop_res = auto_crop_document(raw_bgr, corner_result=c_res)
+        crop_res_img = crop_res.image
+        cropped_flag = crop_res.cropped
+        persp_flag = crop_res.perspective_applied
+        skew = crop_res.skew_angle_deg
+        corners_norm = crop_res.corners_norm
+        conf = crop_res.confidence
+        method = c_res.method
+        needs_manual = crop_res.needs_manual_adjustment
+        reason = crop_res.reason
+        notes = list(c_res.notes)
+
+    corner_vis = render_corner_overlay(raw_bgr, corners_norm, conf, max_dim=900)
+    _save_png(corner_vis, corners_path, max_dim=900)
+    _save_png(crop_res_img, cropped_path)
+
+    enhanced_bgr = enhance_document_image(crop_res_img, enh_opts)
+    opencv_path = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
+    _save_png(enhanced_bgr, opencv_path)
+    _save_png(enhanced_bgr, enhanced_path)
+    _save_png(enhanced_bgr, adj_preview_path, max_dim=900)
+
+    quality = assess_document_quality(enhanced_bgr, corner_result=c_res, cropped=cropped_flag, is_digital_pdf=False)
+
+    is_enh_modified = (
+        enh_opts.mode != "original"
+        or enh_opts.brightness != 0
+        or abs(enh_opts.contrast - 1.0) >= 1e-3
+        or enh_opts.denoise
+    )
+    differs = cropped_flag or persp_flag or abs(skew) >= 0.5 or is_enh_modified
+
+    page_db.perspective_applied = persp_flag
+    page_db.skew_angle_deg = skew
+    page_db.differs_from_original = differs
+    page_db.adjusted_preview_path = str(adj_preview_path)
+    page_db.original_preview_path = str(orig_preview_path)
+    if quality.warnings:
+        page_db.margin_warning = quality.warnings[0]
+    page_db.processing_note = "; ".join(notes[:2]) if notes else "Ready"
+
+    return {
+        "page_id": page_db.id,
+        "page_number": page_db.page_number,
+        "source_type": "scanned_pdf" if working_pdf.suffix.lower() == ".pdf" else "image",
+        "edge_detected": c_res.detected,
+        "confidence": conf,
+        "method": method,
+        "corners_norm": corners_norm,
+        "needs_manual_adjustment": needs_manual,
+        "reason": reason,
+        "cropped": cropped_flag,
+        "perspective_applied": persp_flag,
+        "skew_angle_deg": skew,
+        "enhancement": {
+            "mode": enh_opts.mode,
+            "brightness": enh_opts.brightness,
+            "contrast": enh_opts.contrast,
+            "denoise": enh_opts.denoise,
+            "clahe": enh_opts.clahe,
+            "sharpen": enh_opts.sharpen,
+            "normalize_background": enh_opts.normalize_background,
+        },
+        "differs_from_original": differs,
+        "selected_output": "original" if force_no_crop else "opencv",
+        "docres": None,
+        "quality": _quality_to_dict(quality),
+        "notes": notes,
+    }
+
+
+def _init_or_load_job_cv_state(db: Session, session_id: str, job: PrintJob) -> dict:
+    dirs = _cv_dirs(session_id, job)
+    existing = _load_state(dirs["state_file"])
+    if existing is not None:
+        return existing
+
+    t0 = time.perf_counter()
+    if not job.working_pdf_path or not Path(job.working_pdf_path).exists():
+        raise HTTPException(status_code=404, detail="Working document file unavailable.")
+
+    working_pdf = Path(job.working_pdf_path)
+    inspected = {p.page_number: p for p in inspect_pdf_pages(working_pdf)}
+    ordered_pages = sorted(job.pages, key=lambda p: p.display_order)
+
+    page_states = []
+    # Default: preserve original brightness/colors, run edge/corner detection automatically;
+    # for raster/camera images, auto-crop when confident and apply subtle clean defaults only when user selects or keep 'color_enhanced' / 'original' cleanly
+    for db_page in ordered_pages:
+        pdf_info = inspected.get(db_page.page_number)
+        is_digital = bool(pdf_info.is_digital_vector) if pdf_info else False
+        default_opts = EnhancementOptions(mode="original")
+        p_state = _process_single_page_stage1(
+            db_page,
+            working_pdf,
+            dirs,
+            is_digital_pdf=is_digital,
+            enh_opts=default_opts,
+        )
+        page_states.append(p_state)
+
+    any_differs = any(p.get("differs_from_original", False) for p in page_states)
+    state = {
+        "job_id": job.id,
+        "stage": "stage1_opencv",
+        "processing_time_ms": int(round((time.perf_counter() - t0) * 1000)),
+        "pages": page_states,
+    }
+    _save_state(dirs["state_file"], state)
+    _rebuild_adjusted_pdf(job, dirs, state)
+    job.has_alignment_changes = any_differs
+    job.use_adjusted_version = True
+    db.commit()
+    db.refresh(job)
+    return state
+
+
+# --- Routes ---
+
+@router.get("/jobs/{job_id}")
+def get_cv_job_state(
+    job_id: str,
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    state = _init_or_load_job_cv_state(db, session_id, job)
+    return {"job": serialize_job(job, db), "state": state}
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/crop")
+def update_page_crop(
+    job_id: str,
+    page_id: int,
+    payload: CropAdjustRequest,
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    if job.payment_status == "paid":
+        raise HTTPException(status_code=400, detail="Cannot edit document after payment.")
+
+    page_db = next((p for p in job.pages if p.id == page_id), None)
+    if not page_db:
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    state = _init_or_load_job_cv_state(db, session_id, job)
+    dirs = _cv_dirs(session_id, job)
+    working_pdf = Path(job.working_pdf_path or "")
+
+    existing_p = next((p for p in state["pages"] if p["page_id"] == page_id), None)
+    enh_raw = (existing_p or {}).get("enhancement", {})
+    enh_opts = EnhancementOptions(
+        mode=enh_raw.get("mode", "original"),
+        brightness=int(enh_raw.get("brightness", 0)),
+        contrast=float(enh_raw.get("contrast", 1.0)),
+        denoise=bool(enh_raw.get("denoise", False)),
+        clahe=bool(enh_raw.get("clahe", True)),
+        sharpen=bool(enh_raw.get("sharpen", True)),
+        normalize_background=bool(enh_raw.get("normalize_background", True)),
+    )
+
+    t0 = time.perf_counter()
+    try:
+        updated_p = _process_single_page_stage1(
+            page_db,
+            working_pdf,
+            dirs,
+            is_digital_pdf=(existing_p or {}).get("source_type") == "digital_pdf",
+            enh_opts=enh_opts,
+            manual_corners_norm=None if payload.auto else payload.corners_norm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    state["pages"] = [updated_p if p["page_id"] == page_id else p for p in state["pages"]]
+    state["processing_time_ms"] = int(round((time.perf_counter() - t0) * 1000))
+    _save_state(dirs["state_file"], state)
+    _rebuild_adjusted_pdf(job, dirs, state)
+
+    job.has_alignment_changes = any(p.get("differs_from_original", False) for p in state["pages"])
+    job.use_adjusted_version = True
+    db.commit()
+    db.refresh(job)
+    return {"job": serialize_job(job, db), "state": state}
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/enhance")
+def enhance_page(
+    job_id: str,
+    page_id: int,
+    payload: EnhancePageRequest,
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    if job.payment_status == "paid":
+        raise HTTPException(status_code=400, detail="Cannot edit document after payment.")
+
+    page_db = next((p for p in job.pages if p.id == page_id), None)
+    if not page_db:
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    state = _init_or_load_job_cv_state(db, session_id, job)
+    dirs = _cv_dirs(session_id, job)
+    existing_p = next((p for p in state["pages"] if p["page_id"] == page_id), None)
+    if not existing_p:
+        raise HTTPException(status_code=404, detail="Page CV state not found.")
+
+    if existing_p.get("source_type") == "digital_pdf":
+        return {"job": serialize_job(job, db), "state": state}
+
+    cropped_path = dirs["adj"] / f"cv_cropped_p{page_db.page_number}.png"
+    enhanced_path = dirs["adj"] / f"cv_enhanced_p{page_db.page_number}.png"
+    adj_preview_path = Path(page_db.adjusted_preview_path) if page_db.adjusted_preview_path else (dirs["prev"] / f"page_{page_db.page_number}_adj.png")
+
+    base_bgr = cv2.imread(str(cropped_path), cv2.IMREAD_COLOR)
+    if base_bgr is None:
+        base_bgr, _ = _extract_source_bgr(Path(job.working_pdf_path or ""), page_db.page_number)
+        _save_png(base_bgr, cropped_path)
+
+    t0 = time.perf_counter()
+    enh_opts = EnhancementOptions(
+        mode=payload.mode,
+        brightness=payload.brightness,
+        contrast=payload.contrast,
+        denoise=payload.denoise,
+        clahe=payload.clahe,
+        sharpen=payload.sharpen,
+        normalize_background=payload.normalize_background,
+    )
+    enh_bgr = enhance_document_image(base_bgr, enh_opts)
+    opencv_path = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
+    _save_png(enh_bgr, opencv_path)
+    _save_png(enh_bgr, enhanced_path)
+    _save_png(enh_bgr, adj_preview_path, max_dim=900)
+
+    is_enh_modified = (
+        payload.mode != "original"
+        or payload.brightness != 0
+        or abs(payload.contrast - 1.0) >= 1e-3
+        or payload.denoise
+    )
+    differs = bool(existing_p.get("cropped") or existing_p.get("perspective_applied") or is_enh_modified)
+
+    c_res = CornerDetectionResult(
+        detected=bool(existing_p.get("edge_detected", True)),
+        confidence=float(existing_p.get("confidence", 1.0)),
+        corners_norm=existing_p.get("corners_norm", []),
+        corners_px=[],
+        method=str(existing_p.get("method", "existing")),
+        needs_manual_adjustment=bool(existing_p.get("needs_manual_adjustment", False)),
+        area_ratio=1.0,
+    )
+    quality = assess_document_quality(enh_bgr, corner_result=c_res, cropped=bool(existing_p.get("cropped")), is_digital_pdf=False)
+
+    existing_p["enhancement"] = {
+        "mode": payload.mode,
+        "brightness": payload.brightness,
+        "contrast": payload.contrast,
+        "denoise": payload.denoise,
+        "clahe": payload.clahe,
+        "sharpen": payload.sharpen,
+        "normalize_background": payload.normalize_background,
+    }
+    existing_p["selected_output"] = "opencv"
+    existing_p["differs_from_original"] = differs
+    existing_p["quality"] = _quality_to_dict(quality)
+    page_db.differs_from_original = differs
+    page_db.adjusted_preview_path = str(adj_preview_path)
+    if quality.warnings:
+        page_db.margin_warning = quality.warnings[0]
+
+    state["processing_time_ms"] = int(round((time.perf_counter() - t0) * 1000))
+    _save_state(dirs["state_file"], state)
+    _rebuild_adjusted_pdf(job, dirs, state)
+
+    job.has_alignment_changes = any(p.get("differs_from_original", False) for p in state["pages"])
+    job.use_adjusted_version = True
+    db.commit()
+    db.refresh(job)
+    return {"job": serialize_job(job, db), "state": state}
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/docres")
+def run_docres_stage2(
+    job_id: str,
+    page_id: int,
+    payload: DocResTaskRequest,
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    if job.payment_status == "paid":
+        raise HTTPException(status_code=400, detail="Cannot edit document after payment.")
+
+    page_db = next((p for p in job.pages if p.id == page_id), None)
+    if not page_db:
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    state = _init_or_load_job_cv_state(db, session_id, job)
+    dirs = _cv_dirs(session_id, job)
+    existing_p = next((p for p in state["pages"] if p["page_id"] == page_id), None)
+    if not existing_p:
+        raise HTTPException(status_code=404, detail="Page CV state not found.")
+    if existing_p.get("source_type") == "digital_pdf":
+        return {"job": serialize_job(job, db), "state": state}
+
+    cropped_path = dirs["adj"] / f"cv_cropped_p{page_db.page_number}.png"
+    base_bgr = cv2.imread(str(cropped_path), cv2.IMREAD_COLOR)
+    if base_bgr is None:
+        base_bgr, _ = _extract_source_bgr(Path(job.working_pdf_path or ""), page_db.page_number)
+        _save_png(base_bgr, cropped_path)
+
+    t0 = time.perf_counter()
+    res = run_docres_enhancement(base_bgr, task=payload.task)
+    docres_path = dirs["adj"] / f"cv_docres_p{page_db.page_number}.png"
+    _save_png(res.image, docres_path)
+
+    existing_p["docres"] = {
+        "task": res.task,
+        "executed_engine": res.executed_engine,
+        "fallback_used": res.fallback_used,
+        "device": res.device,
+        "notes": res.notes,
+    }
+    state["processing_time_ms"] = int(round((time.perf_counter() - t0) * 1000))
+    _save_state(dirs["state_file"], state)
+    db.commit()
+    db.refresh(job)
+    return {"job": serialize_job(job, db), "state": state}
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/select-output")
+def select_preferred_output(
+    job_id: str,
+    page_id: int,
+    payload: SelectOutputRequest,
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    if job.payment_status == "paid":
+        raise HTTPException(status_code=400, detail="Cannot edit document after payment.")
+
+    page_db = next((p for p in job.pages if p.id == page_id), None)
+    if not page_db:
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    state = _init_or_load_job_cv_state(db, session_id, job)
+    dirs = _cv_dirs(session_id, job)
+    existing_p = next((p for p in state["pages"] if p["page_id"] == page_id), None)
+    if not existing_p:
+        raise HTTPException(status_code=404, detail="Page CV state not found.")
+
+    raw_path = dirs["work"] / f"cv_raw_p{page_db.page_number}.png"
+    opencv_path = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
+    docres_path = dirs["adj"] / f"cv_docres_p{page_db.page_number}.png"
+    enhanced_path = dirs["adj"] / f"cv_enhanced_p{page_db.page_number}.png"
+    adj_preview_path = Path(page_db.adjusted_preview_path) if page_db.adjusted_preview_path else (dirs["prev"] / f"page_{page_db.page_number}_adj.png")
+
+    if payload.choice == "original":
+        src = raw_path
+        differs = False
+    elif payload.choice == "docres":
+        if not docres_path.exists():
+            raise HTTPException(status_code=400, detail="Run Stage 2 DocRes enhancement before selecting DocRes output.")
+        src = docres_path
+        differs = True
+    else:
+        src = opencv_path if opencv_path.exists() else (dirs["adj"] / f"cv_cropped_p{page_db.page_number}.png")
+        differs = bool(existing_p.get("cropped") or existing_p.get("perspective_applied") or existing_p.get("enhancement", {}).get("mode", "original") != "original")
+
+    chosen_bgr = cv2.imread(str(src), cv2.IMREAD_COLOR)
+    if chosen_bgr is None:
+        raise HTTPException(status_code=404, detail="Selected image variant unavailable.")
+
+    _save_png(chosen_bgr, enhanced_path)
+    _save_png(chosen_bgr, adj_preview_path, max_dim=900)
+    c_res = CornerDetectionResult(
+        detected=bool(existing_p.get("edge_detected", True)),
+        confidence=float(existing_p.get("confidence", 1.0)),
+        corners_norm=existing_p.get("corners_norm", []),
+        corners_px=[],
+        method=str(existing_p.get("method", "existing")),
+        needs_manual_adjustment=bool(existing_p.get("needs_manual_adjustment", False)),
+        area_ratio=1.0,
+    )
+    quality = assess_document_quality(chosen_bgr, corner_result=c_res, cropped=(payload.choice != "original" and bool(existing_p.get("cropped"))), is_digital_pdf=(existing_p.get("source_type") == "digital_pdf"))
+
+    existing_p["selected_output"] = payload.choice
+    existing_p["differs_from_original"] = differs
+    existing_p["quality"] = _quality_to_dict(quality)
+    page_db.differs_from_original = differs
+    page_db.adjusted_preview_path = str(adj_preview_path)
+    page_db.processing_note = f"Selected output: {payload.choice}"
+
+    _save_state(dirs["state_file"], state)
+    _rebuild_adjusted_pdf(job, dirs, state)
+    job.has_alignment_changes = any(p.get("differs_from_original", False) for p in state["pages"])
+    job.use_adjusted_version = job.has_alignment_changes or payload.choice != "original"
+    db.commit()
+    db.refresh(job)
+    return {"job": serialize_job(job, db), "state": state}
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/reset")
+def reset_page_to_original(
+    job_id: str,
+    page_id: int,
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    if job.payment_status == "paid":
+        raise HTTPException(status_code=400, detail="Cannot edit document after payment.")
+
+    page_db = next((p for p in job.pages if p.id == page_id), None)
+    if not page_db:
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    state = _init_or_load_job_cv_state(db, session_id, job)
+    dirs = _cv_dirs(session_id, job)
+    working_pdf = Path(job.working_pdf_path or "")
+    existing_p = next((p for p in state["pages"] if p["page_id"] == page_id), None)
+
+    updated_p = _process_single_page_stage1(
+        page_db,
+        working_pdf,
+        dirs,
+        is_digital_pdf=(existing_p or {}).get("source_type") == "digital_pdf",
+        enh_opts=EnhancementOptions(mode="original"),
+        force_no_crop=True,
+    )
+    state["pages"] = [updated_p if p["page_id"] == page_id else p for p in state["pages"]]
+    _save_state(dirs["state_file"], state)
+    _rebuild_adjusted_pdf(job, dirs, state)
+
+    job.has_alignment_changes = any(p.get("differs_from_original", False) for p in state["pages"])
+    job.use_adjusted_version = job.has_alignment_changes
+    db.commit()
+    db.refresh(job)
+    return {"job": serialize_job(job, db), "state": state}
+
+
+@router.get("/docres/status")
+def get_docres_status():
+    caps = probe_docres_capabilities()
+    return {
+        "available": caps.available,
+        "torch_available": caps.torch_available,
+        "device": caps.device,
+        "repo_present": caps.repo_present,
+        "docres_weights_present": caps.docres_weights_present,
+        "mbd_weights_present": caps.mbd_weights_present,
+        "sufficient_memory": caps.sufficient_memory,
+        "available_ram_gb": caps.available_ram_gb,
+        "repo_dir": caps.repo_dir,
+        "weights_dir": caps.weights_dir,
+        "supported_tasks": caps.supported_tasks,
+        "fallback_mode": caps.fallback_mode,
+        "reason": caps.reason,
+    }
+
+
+@router.get("/jobs/{job_id}/pages/{page_id}/image")
+def get_cv_page_image(
+    job_id: str,
+    page_id: int,
+    kind: Literal["raw", "corners", "edges", "cropped", "enhanced", "opencv", "docres", "original"] = Query(default="enhanced"),
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    page_db = next((p for p in job.pages if p.id == page_id), None)
+    if not page_db:
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    _init_or_load_job_cv_state(db, session_id, job)
+    dirs = _cv_dirs(session_id, job)
+
+    opencv_file = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
+    enh_file = dirs["adj"] / f"cv_enhanced_p{page_db.page_number}.png"
+    path_map = {
+        "raw": dirs["work"] / f"cv_raw_p{page_db.page_number}.png",
+        "original": Path(page_db.original_preview_path or "") if page_db.original_preview_path else (dirs["work"] / f"cv_raw_p{page_db.page_number}.png"),
+        "corners": dirs["prev"] / f"cv_corners_p{page_db.page_number}.png",
+        "edges": dirs["prev"] / f"cv_edges_p{page_db.page_number}.png",
+        "cropped": dirs["adj"] / f"cv_cropped_p{page_db.page_number}.png",
+        "enhanced": enh_file,
+        "opencv": opencv_file if opencv_file.exists() else enh_file,
+        "docres": dirs["adj"] / f"cv_docres_p{page_db.page_number}.png",
+    }
+    target = path_map[kind]
+    if not target.exists():
+        fallback = dirs["work"] / f"cv_raw_p{page_db.page_number}.png"
+        if not fallback.exists():
+            raise HTTPException(status_code=404, detail=f"CV image '{kind}' unavailable.")
+        target = fallback
+
+    return FileResponse(
+        path=str(target),
+        media_type="image/png",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@router.get("/jobs/{job_id}/final-print.pdf")
+def download_cv_final_print_pdf(
+    job_id: str,
+    download: bool = Query(default=False),
+    paper_size: Optional[str] = Query(default=None),
+    color_mode: Optional[str] = Query(default=None),
+    orientation: Optional[str] = Query(default=None),
+    scaling: Optional[str] = Query(default=None),
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    state = _init_or_load_job_cv_state(db, session_id, job)
+    dirs = _cv_dirs(session_id, job)
+    working_pdf = Path(job.working_pdf_path or "")
+    if not working_pdf.exists():
+        raise HTTPException(status_code=404, detail="Working document unavailable.")
+
+    pages_by_num = {int(p["page_number"]): p for p in state.get("pages", [])}
+    selected = [
+        p for p in sorted(job.pages, key=lambda item: item.display_order) if p.is_selected
+    ]
+    if not selected:
+        raise HTTPException(status_code=400, detail="At least one page must be selected.")
+
+    inputs: List[PrintPageInput] = []
+    for db_p in selected:
+        p_meta = pages_by_num.get(db_p.page_number)
+        enh_path = dirs["adj"] / f"cv_enhanced_p{db_p.page_number}.png"
+        use_raster = (
+            job.use_adjusted_version
+            and bool(p_meta)
+            and p_meta.get("source_type") != "digital_pdf"
+            and p_meta.get("differs_from_original", False)
+            and enh_path.exists()
+        )
+        inputs.append(
+            PrintPageInput(
+                page_number=db_p.page_number,
+                user_rotation_deg=db_p.user_rotation_deg,
+                processed_image_path=enh_path if use_raster else None,
+            )
+        )
+
+    out_pdf = session_manager.get_session_dir(session_id) / "print_ready" / f"{job.id}_cv_final.pdf"
+    build_cv_print_ready_pdf(
+        source_pdf_path=working_pdf,
+        output_pdf_path=out_pdf,
+        pages=inputs,
+        paper_size=paper_size or job.paper_size,
+        scaling=scaling or job.scaling,
+        orientation=orientation or job.orientation,
+        color_mode=color_mode or job.color_mode,
+    )
+
+    headers = {"Cache-Control": "no-store"}
+    if download:
+        stem = Path(job.original_filename or job.id).stem
+        headers["Content-Disposition"] = f'attachment; filename="{stem}_print_ready.pdf"'
+
+    return FileResponse(path=str(out_pdf), media_type="application/pdf", headers=headers)

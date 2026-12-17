@@ -1,6 +1,7 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Eye,
   File as FileIcon,
   Lock,
   Trash2,
@@ -43,6 +44,26 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
   const [pwInput, setPwInput] = useState('');
   const [pwError, setPwError] = useState<string | null>(null);
   const [passwordsMap, setPasswordsMap] = useState<Record<string, string>>({});
+  const [localPreviews, setLocalPreviews] = useState<Record<string, string>>({});
+  const [inspectedFile, setInspectedFile] = useState<{ name: string; url: string; ext: string } | null>(null);
+
+  useEffect(() => {
+    const next: Record<string, string> = {};
+    const created: string[] = [];
+    for (const f of files) {
+      const ext = f.name.split('.').pop()?.toLowerCase() || '';
+      if (['jpg', 'jpeg', 'png', 'pdf'].includes(ext)) {
+        const key = `${f.name}_${f.size}`;
+        const url = URL.createObjectURL(f);
+        next[key] = url;
+        created.push(url);
+      }
+    }
+    setLocalPreviews(next);
+    return () => {
+      created.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [files]);
 
   const allowedSet = new Set(config.allowed_extensions.map((e) => e.toLowerCase()));
   const maxBytes = config.max_upload_size_mb * 1024 * 1024;
@@ -251,28 +272,55 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
           </div>
 
           <ul className="divide-y divide-slate-100">
-            {files.map((file, idx) => (
-              <li key={`${file.name}-${idx}`} className="flex items-center justify-between gap-3 py-3">
-                <div className="flex min-w-0 items-center gap-3">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
-                    <FileIcon className="h-5 w-5" />
+            {files.map((file, idx) => {
+              const ext = file.name.split('.').pop()?.toLowerCase() || '';
+              const previewUrl = localPreviews[`${file.name}_${file.size}`];
+              const isRaster = ['jpg', 'jpeg', 'png'].includes(ext);
+              return (
+                <li key={`${file.name}-${idx}`} className="flex items-center justify-between gap-3 py-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    {isRaster && previewUrl ? (
+                      <img
+                        src={previewUrl}
+                        alt={file.name}
+                        className="h-12 w-12 shrink-0 rounded-xl border border-slate-200 object-cover bg-slate-50"
+                      />
+                    ) : (
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+                        <FileIcon className="h-5 w-5" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-bold text-slate-900">{file.name}</p>
+                      <p className="text-xs tabular-nums text-slate-500">
+                        {ext.toUpperCase()} • {formatSize(file.size)}
+                      </p>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-bold text-slate-900">{file.name}</p>
-                    <p className="text-xs tabular-nums text-slate-500">{formatSize(file.size)}</p>
+                  <div className="flex items-center gap-1.5">
+                    {previewUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setInspectedFile({ name: file.name, url: previewUrl, ext })}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        <span className="hidden sm:inline">Preview</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={uploading}
+                      onClick={() => removeFile(idx)}
+                      className="rounded-xl p-2 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
+                      aria-label="Remove file"
+                    >
+                      <Trash2 className="h-5 w-5" />
+                    </button>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  disabled={uploading}
-                  onClick={() => removeFile(idx)}
-                  className="rounded-xl p-2 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
-                  aria-label="Remove file"
-                >
-                  <Trash2 className="h-5 w-5" />
-                </button>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
 
           {uploading && (
@@ -366,6 +414,31 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
             <Button type="submit">Unlock & Process</Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Original File Preview Modal */}
+      <Modal
+        open={Boolean(inspectedFile)}
+        onClose={() => setInspectedFile(null)}
+        title={inspectedFile ? `Original File Preview — ${inspectedFile.name}` : 'Original Preview'}
+        maxWidth="max-w-3xl"
+      >
+        {inspectedFile &&
+          (inspectedFile.ext === 'pdf' ? (
+            <iframe
+              src={inspectedFile.url}
+              title={inspectedFile.name}
+              className="h-[62vh] w-full rounded-xl border border-slate-200 bg-white"
+            />
+          ) : (
+            <div className="flex justify-center rounded-xl bg-slate-100 p-3">
+              <img
+                src={inspectedFile.url}
+                alt={inspectedFile.name}
+                className="max-h-[62vh] w-auto rounded-lg border border-slate-200 bg-white object-contain"
+              />
+            </div>
+          ))}
       </Modal>
     </div>
   );

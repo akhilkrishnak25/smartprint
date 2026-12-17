@@ -1,4 +1,8 @@
 import type {
+  CvEnhancementMode,
+  CvJobState,
+  DocResCapabilities,
+  DocResTask,
   KioskConfig,
   PaymentTransaction,
   PriceQuote,
@@ -262,6 +266,135 @@ export async function fetchFinalPreviewPdfBlobUrl(sessionId: string, jobId: stri
   const res = await fetch(`/api/documents/jobs/${encodeURIComponent(jobId)}/final-preview.pdf?t=${Date.now()}`, {
     headers: { 'X-Kiosk-Session': sessionId },
   });
+  if (!res.ok) await parseError(res);
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+// --- Stage 1 OpenCV Document Processing APIs ---
+
+export async function fetchCvJobState(
+  sessionId: string,
+  jobId: string,
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}`, {
+    headers: { 'X-Kiosk-Session': sessionId },
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function cropCvPage(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+  payload: { auto?: boolean; corners_norm?: number[][] },
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/crop`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function enhanceCvPage(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+  payload: {
+    mode: CvEnhancementMode;
+    brightness: number;
+    contrast: number;
+    denoise: boolean;
+    clahe: boolean;
+    sharpen: boolean;
+    normalize_background: boolean;
+  },
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/enhance`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function resetCvPage(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/reset`, {
+    method: 'POST',
+    headers: { 'X-Kiosk-Session': sessionId },
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function fetchCvPageImageBlobUrl(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+  kind: 'raw' | 'corners' | 'edges' | 'cropped' | 'enhanced' | 'opencv' | 'docres' | 'original',
+): Promise<string> {
+  const res = await fetch(
+    `/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/image?kind=${kind}&t=${Date.now()}`,
+    { headers: { 'X-Kiosk-Session': sessionId } },
+  );
+  if (!res.ok) await parseError(res);
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function fetchDocResStatus(): Promise<DocResCapabilities> {
+  const res = await fetch('/api/cv/docres/status');
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function runDocResStage2(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+  task: DocResTask,
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/docres`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify({ task }),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function selectCvPreferredOutput(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+  choice: 'original' | 'opencv' | 'docres',
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/select-output`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify({ choice }),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function fetchCvFinalPrintPdfBlobUrl(
+  sessionId: string,
+  jobId: string,
+  download: boolean = false,
+): Promise<string> {
+  const res = await fetch(
+    `/api/cv/jobs/${encodeURIComponent(jobId)}/final-print.pdf?download=${download ? 'true' : 'false'}&t=${Date.now()}`,
+    { headers: { 'X-Kiosk-Session': sessionId } },
+  );
   if (!res.ok) await parseError(res);
   const blob = await res.blob();
   return URL.createObjectURL(blob);
