@@ -39,13 +39,15 @@ def _interior_angles_deg(quad: np.ndarray) -> List[float]:
     return angles
 
 
-def _edge_support_ratio(quad: np.ndarray, edge_map: np.ndarray, grad_mag: np.ndarray) -> float:
-    """Measure what fraction of the candidate perimeter actually aligns with strong image edges."""
-    h, w = edge_map.shape
+def _precompute_strong_edges_dilated(edge_map: np.ndarray, grad_mag: np.ndarray) -> np.ndarray:
     grad_thresh = max(12.0, float(np.percentile(grad_mag, 78)))
     strong_edges = ((edge_map > 0) | (grad_mag >= grad_thresh)).astype(np.uint8)
-    dilated = cv2.dilate(strong_edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return cv2.dilate(strong_edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
 
+
+def _edge_support_ratio(quad: np.ndarray, dilated_edges: np.ndarray) -> float:
+    """Measure what fraction of the candidate perimeter actually aligns with strong image edges."""
+    h, w = dilated_edges.shape
     hits = 0
     total = 0
     for i in range(4):
@@ -56,7 +58,7 @@ def _edge_support_ratio(quad: np.ndarray, edge_map: np.ndarray, grad_mag: np.nda
             y = int(round(p0[1] + (p1[1] - p0[1]) * t))
             if 0 <= x < w and 0 <= y < h:
                 total += 1
-                if dilated[y, x] > 0:
+                if dilated_edges[y, x] > 0:
                     hits += 1
     return float(hits) / float(max(1, total))
 
@@ -85,6 +87,7 @@ def _score_candidate(
     pts: np.ndarray,
     maps: EdgeDetectionMaps,
     source_name: str,
+    dilated_edges: np.ndarray,
 ) -> Optional[Tuple[float, np.ndarray, float, str]]:
     h, w = maps.work_shape
     img_area = float(h * w)
@@ -135,7 +138,7 @@ def _score_candidate(
     # Compute genuine evidence scores
     max_angle_dev = max(abs(a - 90.0) for a in angles)
     angle_score = max(0.0, 1.0 - (max_angle_dev / 48.0))
-    edge_support = _edge_support_ratio(ordered, maps.canny_edges, maps.grad_mag)
+    edge_support = _edge_support_ratio(ordered, dilated_edges)
     contrast_score = _inside_outside_contrast(ordered, maps.gray)
 
     # Discourage picking tiny sub-boxes inside a full sheet or border-hugging full-canvas noise
@@ -238,6 +241,7 @@ def detect_document_corners(
         ("adaptive_mask", maps.adaptive_mask),
     ]
 
+    dilated_edges = _precompute_strong_edges_dilated(maps.canny_edges, maps.grad_mag)
     best: Optional[Tuple[float, np.ndarray, float, str]] = None
     evaluated = 0
 
@@ -258,7 +262,7 @@ def detect_document_corners(
                 approx = cv2.approxPolyDP(hull, eps_mult * peri, True)
                 evaluated += 1
                 if len(approx) == 4:
-                    scored = _score_candidate(approx.reshape(4, 2), maps, src_name)
+                    scored = _score_candidate(approx.reshape(4, 2), maps, src_name, dilated_edges)
                     if scored and (best is None or scored[0] > best[0]):
                         best = scored
                     break
@@ -268,7 +272,7 @@ def detect_document_corners(
                 rect = cv2.minAreaRect(hull)
                 box = cv2.boxPoints(rect)
                 evaluated += 1
-                scored = _score_candidate(box, maps, f"{src_name}_rect")
+                scored = _score_candidate(box, maps, f"{src_name}_rect", dilated_edges)
                 if scored:
                     # Slight penalty vs true approxPolyDP unless edge support is strong
                     adjusted = (scored[0] * 0.95, scored[1], scored[2], scored[3])
@@ -278,7 +282,7 @@ def detect_document_corners(
     hough_quad = _hough_quad_candidate(maps)
     if hough_quad is not None:
         evaluated += 1
-        scored = _score_candidate(hough_quad, maps, "hough_lines")
+        scored = _score_candidate(hough_quad, maps, "hough_lines", dilated_edges)
         if scored and (best is None or scored[0] > best[0]):
             best = scored
 

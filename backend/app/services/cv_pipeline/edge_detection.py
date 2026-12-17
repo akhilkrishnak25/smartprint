@@ -71,7 +71,7 @@ def _compute_border_distance_mask(bgr: np.ndarray) -> np.ndarray:
     return cleaned
 
 
-def detect_document_edges(bgr: np.ndarray, work_max_dim: int = 900) -> EdgeDetectionMaps:
+def detect_document_edges(bgr: np.ndarray, work_max_dim: int = 560) -> EdgeDetectionMaps:
     """
     Run OpenCV grayscale conversion, Gaussian blur, Canny edge detection,
     morphological closing, illumination-normalized edges, and border separation.

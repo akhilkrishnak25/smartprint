@@ -342,7 +342,7 @@ export async function fetchCvPageImageBlobUrl(
   kind: 'raw' | 'corners' | 'edges' | 'cropped' | 'enhanced' | 'opencv' | 'docres' | 'original',
 ): Promise<string> {
   const res = await fetch(
-    `/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/image?kind=${kind}&t=${Date.now()}`,
+    `/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/image?kind=${kind}&display=true&t=${Date.now()}`,
     { headers: { 'X-Kiosk-Session': sessionId } },
   );
   if (!res.ok) await parseError(res);

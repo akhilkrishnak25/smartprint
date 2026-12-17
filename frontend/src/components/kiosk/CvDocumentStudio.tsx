@@ -134,44 +134,45 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
     }
   }, [activeCvPage]);
 
-  // Load page CV visual assets cleanly ONLY after initial cvState finishes (eliminates parallel backend init races)
+  const cvReady = Boolean(cvState);
+  const activePageId = activePage?.id;
+
+  // Load core Stage 1 images ONLY when page changes or CV processing modifies them (never re-fetch on tab clicks)
   useEffect(() => {
-    if (!activePage || !cvState) return;
+    if (!activePageId || !cvReady) return;
     let cancelled = false;
     const urls: string[] = [];
 
     async function loadAssets() {
       try {
-        const requests: Array<Promise<string | null>> = [
-          fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'raw'),
-          fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'cropped'),
-          fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'enhanced'),
-          showEdgesOverlay
-            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'edges').catch(() => null)
+        const isCropped = Boolean(activeCvPage?.cropped || activeCvPage?.perspective_applied);
+        const isEnhModified =
+          (activeCvPage?.enhancement?.mode || 'original') !== 'original' ||
+          Boolean(activeCvPage?.enhancement?.brightness) ||
+          Math.abs((activeCvPage?.enhancement?.contrast ?? 1.0) - 1.0) >= 1e-3 ||
+          Boolean(activeCvPage?.enhancement?.denoise);
+
+        const [rUrl, cUrl, enhUrl] = await Promise.all([
+          fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'raw'),
+          isCropped ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'cropped') : Promise.resolve(null),
+          isEnhModified || activeCvPage?.selected_output === 'docres'
+            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'enhanced')
             : Promise.resolve(null),
-          tab === 'docres'
-            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'opencv').catch(() => null)
-            : Promise.resolve(null),
-          tab === 'docres' && activeCvPage?.docres
-            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'docres').catch(() => null)
-            : Promise.resolve(null),
-        ];
-        const [rUrl, cUrl, enhUrl, eUrl, cvUrl, drUrl] = await Promise.all(requests);
+        ]);
         if (cancelled) {
-          [rUrl, cUrl, enhUrl, eUrl, cvUrl, drUrl].forEach((u) => {
+          [rUrl, cUrl, enhUrl].forEach((u) => {
             if (u) URL.revokeObjectURL(u);
           });
           return;
         }
-        [rUrl, cUrl, enhUrl, eUrl, cvUrl, drUrl].forEach((u) => {
+        [rUrl, cUrl, enhUrl].forEach((u) => {
           if (u) urls.push(u);
         });
+        const resolvedCrop = cUrl || rUrl;
+        const resolvedEnh = enhUrl || resolvedCrop;
         setRawUrl(rUrl);
-        setCroppedUrl(cUrl);
-        setEnhancedUrl(enhUrl);
-        if (eUrl) setEdgesUrl(eUrl);
-        if (cvUrl) setOpencvUrl(cvUrl);
-        setDocresUrl(drUrl);
+        setCroppedUrl(resolvedCrop);
+        setEnhancedUrl(resolvedEnh);
       } catch {
         // Ignore transient asset fetch errors
       }
@@ -182,7 +183,57 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
       cancelled = true;
       urls.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [sessionId, job.id, activePage, cvState, cvRevision, showEdgesOverlay, tab]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, job.id, activePageId, cvReady, cvRevision]);
+
+  // Lazy load Canny edge visualization ONLY when toggled on
+  useEffect(() => {
+    if (!showEdgesOverlay || !activePageId || !cvReady) return;
+    let cancelled = false;
+    let created: string | null = null;
+    fetchCvPageImageBlobUrl(sessionId, job.id, activePageId, 'edges')
+      .then((u) => {
+        if (cancelled) {
+          URL.revokeObjectURL(u);
+          return;
+        }
+        created = u;
+        setEdgesUrl(u);
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [showEdgesOverlay, sessionId, job.id, activePageId, cvReady, cvRevision]);
+
+  // Lazy load Stage 2 comparison previews ONLY when DocRes tab is active
+  useEffect(() => {
+    if (tab !== 'docres' || !activePageId || !cvReady) return;
+    let cancelled = false;
+    const urls: string[] = [];
+    Promise.all([
+      fetchCvPageImageBlobUrl(sessionId, job.id, activePageId, 'opencv').catch(() => null),
+      activeCvPage?.docres
+        ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId, 'docres').catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([cvUrl, drUrl]) => {
+      if (cancelled) {
+        if (cvUrl) URL.revokeObjectURL(cvUrl);
+        if (drUrl) URL.revokeObjectURL(drUrl);
+        return;
+      }
+      if (cvUrl) urls.push(cvUrl);
+      if (drUrl) urls.push(drUrl);
+      if (cvUrl) setOpencvUrl(cvUrl);
+      setDocresUrl(drUrl);
+    });
+    return () => {
+      cancelled = true;
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, sessionId, job.id, activePageId, cvReady, cvRevision, Boolean(activeCvPage?.docres)]);
 
   // Load embedded final print PDF when user opens Final Preview tab
   useEffect(() => {

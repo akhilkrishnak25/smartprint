@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -213,6 +214,10 @@ def _rebuild_adjusted_pdf(job: PrintJob, dirs: Dict[str, Path], state: dict) -> 
             )
         )
 
+    if not any(inp.processed_image_path is not None for inp in inputs):
+        shutil.copy2(working_pdf, adjusted_pdf)
+        return
+
     build_cv_print_ready_pdf(
         source_pdf_path=working_pdf,
         output_pdf_path=adjusted_pdf,
@@ -258,11 +263,9 @@ def _process_single_page_stage1(
 
     if is_digital_pdf:
         # Never run destructive edge crop / perspective warp on native vector digital PDFs
-        _save_png(raw_bgr, edges_path, max_dim=850)
-        _save_png(raw_bgr, corners_path, max_dim=850)
-        _save_png(raw_bgr, cropped_path)
-        _save_png(raw_bgr, enhanced_path)
-        _save_png(raw_bgr, adj_preview_path, max_dim=850)
+        shutil.copy2(orig_preview_path, adj_preview_path)
+        shutil.copy2(raw_path, cropped_path)
+        shutil.copy2(raw_path, enhanced_path)
         quality = assess_document_quality(raw_bgr, is_digital_pdf=True)
         page_db.perspective_applied = False
         page_db.differs_from_original = page_db.auto_rotation_deg != 0
@@ -294,10 +297,8 @@ def _process_single_page_stage1(
             "notes": ["Digital PDF page: layout and vector text preserved without perspective warping."],
         }
 
-    # Raster image or scanned PDF page -> full Stage 1 CV processing
+    # Raster image or scanned PDF page -> full Stage 1 CV processing (edge/corner previews render lazily on request)
     maps = detect_document_edges(raw_bgr)
-    edge_vis = render_edge_overlay(raw_bgr, maps)
-    _save_png(edge_vis, edges_path, max_dim=900)
 
     if force_no_crop:
         c_res = CornerDetectionResult(
@@ -354,17 +355,10 @@ def _process_single_page_stage1(
         reason = crop_res.reason
         notes = list(c_res.notes)
 
-    corner_vis = render_corner_overlay(raw_bgr, corners_norm, conf, max_dim=900)
-    _save_png(corner_vis, corners_path, max_dim=900)
-    _save_png(crop_res_img, cropped_path)
-
-    enhanced_bgr = enhance_document_image(crop_res_img, enh_opts)
-    opencv_path = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
-    _save_png(enhanced_bgr, opencv_path)
-    _save_png(enhanced_bgr, enhanced_path)
-    _save_png(enhanced_bgr, adj_preview_path, max_dim=900)
-
-    quality = assess_document_quality(enhanced_bgr, corner_result=c_res, cropped=cropped_flag, is_digital_pdf=False)
+    if not cropped_flag and not persp_flag:
+        shutil.copy2(raw_path, cropped_path)
+    else:
+        _save_png(crop_res_img, cropped_path)
 
     is_enh_modified = (
         enh_opts.mode != "original"
@@ -372,6 +366,19 @@ def _process_single_page_stage1(
         or abs(enh_opts.contrast - 1.0) >= 1e-3
         or enh_opts.denoise
     )
+    opencv_path = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
+    if not is_enh_modified:
+        enhanced_bgr = crop_res_img
+        shutil.copy2(cropped_path, opencv_path)
+        shutil.copy2(cropped_path, enhanced_path)
+    else:
+        enhanced_bgr = enhance_document_image(crop_res_img, enh_opts)
+        _save_png(enhanced_bgr, opencv_path)
+        shutil.copy2(opencv_path, enhanced_path)
+
+    _save_png(enhanced_bgr, adj_preview_path, max_dim=850)
+
+    quality = assess_document_quality(enhanced_bgr, corner_result=c_res, cropped=cropped_flag, is_digital_pdf=False)
     differs = cropped_flag or persp_flag or abs(skew) >= 0.5 or is_enh_modified
 
     page_db.perspective_applied = persp_flag
@@ -815,6 +822,7 @@ def get_cv_page_image(
     job_id: str,
     page_id: int,
     kind: Literal["raw", "corners", "edges", "cropped", "enhanced", "opencv", "docres", "original"] = Query(default="enhanced"),
+    display: bool = Query(default=False),
     session_id: str = Depends(require_kiosk_session),
     db: Session = Depends(get_db),
 ):
@@ -823,14 +831,15 @@ def get_cv_page_image(
     if not page_db:
         raise HTTPException(status_code=404, detail="Page not found.")
 
-    _init_or_load_job_cv_state(db, session_id, job)
+    state = _init_or_load_job_cv_state(db, session_id, job)
     dirs = _cv_dirs(session_id, job)
 
+    raw_file = dirs["work"] / f"cv_raw_p{page_db.page_number}.png"
     opencv_file = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
     enh_file = dirs["adj"] / f"cv_enhanced_p{page_db.page_number}.png"
     path_map = {
-        "raw": dirs["work"] / f"cv_raw_p{page_db.page_number}.png",
-        "original": Path(page_db.original_preview_path or "") if page_db.original_preview_path else (dirs["work"] / f"cv_raw_p{page_db.page_number}.png"),
+        "raw": raw_file,
+        "original": Path(page_db.original_preview_path or "") if page_db.original_preview_path else raw_file,
         "corners": dirs["prev"] / f"cv_corners_p{page_db.page_number}.png",
         "edges": dirs["prev"] / f"cv_edges_p{page_db.page_number}.png",
         "cropped": dirs["adj"] / f"cv_cropped_p{page_db.page_number}.png",
@@ -839,11 +848,38 @@ def get_cv_page_image(
         "docres": dirs["adj"] / f"cv_docres_p{page_db.page_number}.png",
     }
     target = path_map[kind]
+
+    # Lazily generate edge or corner overlays only when requested
+    if not target.exists() and kind in ("edges", "corners") and raw_file.exists():
+        raw_bgr = cv2.imread(str(raw_file), cv2.IMREAD_COLOR)
+        if raw_bgr is not None:
+            if kind == "edges":
+                maps = detect_document_edges(raw_bgr)
+                _save_png(render_edge_overlay(raw_bgr, maps), target, max_dim=850)
+            else:
+                p_meta = next((p for p in state.get("pages", []) if p.get("page_id") == page_id), {})
+                corners = p_meta.get("corners_norm", [[0, 0], [1, 0], [1, 1], [0, 1]])
+                conf = float(p_meta.get("confidence", 1.0))
+                _save_png(render_corner_overlay(raw_bgr, corners, conf, max_dim=850), target, max_dim=850)
+
     if not target.exists():
-        fallback = dirs["work"] / f"cv_raw_p{page_db.page_number}.png"
-        if not fallback.exists():
+        if not raw_file.exists():
             raise HTTPException(status_code=404, detail=f"CV image '{kind}' unavailable.")
-        target = fallback
+        target = raw_file
+
+    # Serve fast 850px display preview for browser UI without downscaling full-res print master
+    if display and kind in ("raw", "cropped", "enhanced", "opencv", "docres"):
+        disp_target = target.with_suffix(".disp.png")
+        if not disp_target.exists() or disp_target.stat().st_mtime < target.stat().st_mtime:
+            bgr = cv2.imread(str(target), cv2.IMREAD_COLOR)
+            if bgr is not None and max(bgr.shape[:2]) > 850:
+                _save_png(bgr, disp_target, max_dim=850)
+                target = disp_target
+            elif bgr is not None:
+                # Already <= 850px; serve directly cleanly
+                pass
+        else:
+            target = disp_target
 
     return FileResponse(
         path=str(target),
@@ -897,6 +933,10 @@ def download_cv_final_print_pdf(
         )
 
     out_pdf = session_manager.get_session_dir(session_id) / "print_ready" / f"{job.id}_cv_final.pdf"
+    if not any(inp.processed_image_path is not None for inp in inputs):
+        shutil.copy2(working_pdf, adjusted_pdf)
+        return
+
     build_cv_print_ready_pdf(
         source_pdf_path=working_pdf,
         output_pdf_path=out_pdf,
