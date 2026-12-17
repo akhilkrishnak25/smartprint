@@ -136,7 +136,7 @@ def build_cv_print_ready_pdf(
                     keep_proportion=True,
                 )
 
-        out_doc.save(str(output_pdf_path), deflate=True, garbage=2)
+        out_doc.save(str(output_pdf_path), deflate=False, garbage=0)
     finally:
         src_doc.close()
         out_doc.close()

@@ -166,7 +166,10 @@ def create_app() -> FastAPI:
             candidate = frontend_dist / full_path
             if candidate.is_file():
                 return FileResponse(str(candidate))
-            return FileResponse(str(frontend_dist / "index.html"))
+            return FileResponse(
+                str(frontend_dist / "index.html"),
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+            )
 
     return app
 

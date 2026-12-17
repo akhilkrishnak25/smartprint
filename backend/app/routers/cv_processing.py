@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
@@ -34,6 +36,18 @@ from app.services.session_service import require_kiosk_session, session_manager
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/cv", tags=["cv-processing"])
+
+_LOCKS_GUARD = threading.Lock()
+_JOB_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _job_lock(job_id: str) -> threading.Lock:
+    with _LOCKS_GUARD:
+        lock = _JOB_LOCKS.get(job_id)
+        if lock is None:
+            lock = threading.Lock()
+            _JOB_LOCKS[job_id] = lock
+        return lock
 
 
 # --- Request Schemas ---
@@ -97,7 +111,9 @@ def _load_state(state_file: Path) -> Optional[dict]:
 
 
 def _save_state(state_file: Path, state: dict) -> None:
-    state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp = state_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(str(tmp), str(state_file))
 
 
 def _extract_source_bgr(working_pdf: Path, page_number: int) -> tuple[np.ndarray, bool]:
@@ -138,7 +154,10 @@ def _save_png(bgr: np.ndarray, path: Path, max_dim: Optional[int] = None) -> Non
             (max(32, int(round(w * scale))), max(32, int(round(h * scale)))),
             interpolation=cv2.INTER_AREA,
         )
-    cv2.imwrite(str(path), out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    # Write to temp file inside same folder before atomic replace so FileResponse never reads half-written PNGs
+    tmp = path.with_suffix(".tmp.png")
+    cv2.imwrite(str(tmp), out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    os.replace(str(tmp), str(path))
 
 
 def _quality_to_dict(q: QualityReport) -> dict:
@@ -400,44 +419,47 @@ def _init_or_load_job_cv_state(db: Session, session_id: str, job: PrintJob) -> d
     if existing is not None:
         return existing
 
-    t0 = time.perf_counter()
-    if not job.working_pdf_path or not Path(job.working_pdf_path).exists():
-        raise HTTPException(status_code=404, detail="Working document file unavailable.")
+    with _job_lock(job.id):
+        existing = _load_state(dirs["state_file"])
+        if existing is not None:
+            return existing
 
-    working_pdf = Path(job.working_pdf_path)
-    inspected = {p.page_number: p for p in inspect_pdf_pages(working_pdf)}
-    ordered_pages = sorted(job.pages, key=lambda p: p.display_order)
+        t0 = time.perf_counter()
+        if not job.working_pdf_path or not Path(job.working_pdf_path).exists():
+            raise HTTPException(status_code=404, detail="Working document file unavailable.")
 
-    page_states = []
-    # Default: preserve original brightness/colors, run edge/corner detection automatically;
-    # for raster/camera images, auto-crop when confident and apply subtle clean defaults only when user selects or keep 'color_enhanced' / 'original' cleanly
-    for db_page in ordered_pages:
-        pdf_info = inspected.get(db_page.page_number)
-        is_digital = bool(pdf_info.is_digital_vector) if pdf_info else False
-        default_opts = EnhancementOptions(mode="original")
-        p_state = _process_single_page_stage1(
-            db_page,
-            working_pdf,
-            dirs,
-            is_digital_pdf=is_digital,
-            enh_opts=default_opts,
-        )
-        page_states.append(p_state)
+        working_pdf = Path(job.working_pdf_path)
+        inspected = {p.page_number: p for p in inspect_pdf_pages(working_pdf)}
+        ordered_pages = sorted(job.pages, key=lambda p: p.display_order)
 
-    any_differs = any(p.get("differs_from_original", False) for p in page_states)
-    state = {
-        "job_id": job.id,
-        "stage": "stage1_opencv",
-        "processing_time_ms": int(round((time.perf_counter() - t0) * 1000)),
-        "pages": page_states,
-    }
-    _save_state(dirs["state_file"], state)
-    _rebuild_adjusted_pdf(job, dirs, state)
-    job.has_alignment_changes = any_differs
-    job.use_adjusted_version = True
-    db.commit()
-    db.refresh(job)
-    return state
+        page_states = []
+        for db_page in ordered_pages:
+            pdf_info = inspected.get(db_page.page_number)
+            is_digital = bool(pdf_info.is_digital_vector) if pdf_info else False
+            default_opts = EnhancementOptions(mode="original")
+            p_state = _process_single_page_stage1(
+                db_page,
+                working_pdf,
+                dirs,
+                is_digital_pdf=is_digital,
+                enh_opts=default_opts,
+            )
+            page_states.append(p_state)
+
+        any_differs = any(p.get("differs_from_original", False) for p in page_states)
+        state = {
+            "job_id": job.id,
+            "stage": "stage1_opencv",
+            "processing_time_ms": int(round((time.perf_counter() - t0) * 1000)),
+            "pages": page_states,
+        }
+        _save_state(dirs["state_file"], state)
+        _rebuild_adjusted_pdf(job, dirs, state)
+        job.has_alignment_changes = any_differs
+        job.use_adjusted_version = True
+        db.commit()
+        db.refresh(job)
+        return state
 
 
 # --- Routes ---

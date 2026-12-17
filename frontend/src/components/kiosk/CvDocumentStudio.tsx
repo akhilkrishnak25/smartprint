@@ -134,9 +134,9 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
     }
   }, [activeCvPage]);
 
-  // Load page CV visual assets cleanly
+  // Load page CV visual assets cleanly ONLY after initial cvState finishes (eliminates parallel backend init races)
   useEffect(() => {
-    if (!activePage) return;
+    if (!activePage || !cvState) return;
     let cancelled = false;
     const urls: string[] = [];
 
@@ -144,29 +144,33 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
       try {
         const requests: Array<Promise<string | null>> = [
           fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'raw'),
-          fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'edges'),
           fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'cropped'),
           fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'enhanced'),
-          fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'opencv'),
-          activeCvPage?.docres
+          showEdgesOverlay
+            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'edges').catch(() => null)
+            : Promise.resolve(null),
+          tab === 'docres'
+            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'opencv').catch(() => null)
+            : Promise.resolve(null),
+          tab === 'docres' && activeCvPage?.docres
             ? fetchCvPageImageBlobUrl(sessionId, job.id, activePage!.id, 'docres').catch(() => null)
             : Promise.resolve(null),
         ];
-        const [rUrl, eUrl, cUrl, enhUrl, cvUrl, drUrl] = await Promise.all(requests);
+        const [rUrl, cUrl, enhUrl, eUrl, cvUrl, drUrl] = await Promise.all(requests);
         if (cancelled) {
-          [rUrl, eUrl, cUrl, enhUrl, cvUrl, drUrl].forEach((u) => {
+          [rUrl, cUrl, enhUrl, eUrl, cvUrl, drUrl].forEach((u) => {
             if (u) URL.revokeObjectURL(u);
           });
           return;
         }
-        [rUrl, eUrl, cUrl, enhUrl, cvUrl, drUrl].forEach((u) => {
+        [rUrl, cUrl, enhUrl, eUrl, cvUrl, drUrl].forEach((u) => {
           if (u) urls.push(u);
         });
         setRawUrl(rUrl);
-        setEdgesUrl(eUrl);
         setCroppedUrl(cUrl);
         setEnhancedUrl(enhUrl);
-        setOpencvUrl(cvUrl);
+        if (eUrl) setEdgesUrl(eUrl);
+        if (cvUrl) setOpencvUrl(cvUrl);
         setDocresUrl(drUrl);
       } catch {
         // Ignore transient asset fetch errors
@@ -178,7 +182,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
       cancelled = true;
       urls.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [sessionId, job.id, activePage, cvRevision]);
+  }, [sessionId, job.id, activePage, cvState, cvRevision, showEdgesOverlay, tab]);
 
   // Load embedded final print PDF when user opens Final Preview tab
   useEffect(() => {
@@ -910,17 +914,39 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
             </div>
           </div>
 
-          {finalPdfUrl ? (
-            <iframe
-              src={finalPdfUrl}
-              title="Final Print-Ready PDF"
-              className="h-[460px] w-full rounded-xl border border-slate-300 bg-white"
-            />
-          ) : (
-            <div className="flex h-64 items-center justify-center rounded-xl border border-slate-200 bg-slate-100 text-xs text-slate-500">
-              Building print-ready A4 PDF preview...
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-100 p-3">
+              <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Approved Page {activePage?.page_number || 1} Image Preview
+              </p>
+              {enhancedUrl || croppedUrl ? (
+                <img
+                  src={enhancedUrl || croppedUrl || ''}
+                  alt="Final print-ready page preview"
+                  className="max-h-[420px] w-auto rounded-lg border border-slate-300 bg-white shadow-sm object-contain"
+                />
+              ) : (
+                <p className="py-12 text-xs text-slate-500">Preparing page preview...</p>
+              )}
             </div>
-          )}
+
+            <div className="flex flex-col">
+              <p className="mb-2 text-center text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                A4 PDF Document Preview
+              </p>
+              {finalPdfUrl ? (
+                <iframe
+                  src={finalPdfUrl}
+                  title="Final Print-Ready PDF"
+                  className="h-[420px] w-full rounded-xl border border-slate-300 bg-white"
+                />
+              ) : (
+                <div className="flex h-[420px] items-center justify-center rounded-xl border border-slate-200 bg-slate-100 text-xs text-slate-500">
+                  Building print-ready A4 PDF preview...
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </Card>
