@@ -477,6 +477,52 @@ def test_permanent_qr_multi_kiosk_isolation_and_connectivity_recovery(client):
         # Queue is now unblocked
         next_empty = client.get("/api/agent/next-job?kiosk_id=KIOSK-02", headers=k2_hdr).json()
         assert next_empty["job"] is None
+
+        # Verify stale 'printing' lock (>3 min) auto-recovers instead of wedging the kiosk queue forever
+        from datetime import datetime, timedelta, timezone
+        from app.models import PrintQueueItem
+
+        st_sess = client.post("/api/kiosk/session", json={"source_mode": "mobile", "kiosk_id": "KIOSK-02"}).json()["session_id"]
+        st_job = client.post(
+            "/api/documents/upload",
+            headers={"X-Kiosk-Session": st_sess},
+            files=[("files", ("stale.pdf", _pdf_bytes("Stale Lock"), "application/pdf"))],
+        ).json()
+        client.post(
+            f"/api/jobs/{st_job['id']}/settings",
+            headers={"X-Kiosk-Session": st_sess},
+            json={"paper_size": "A4", "color_mode": "bw", "print_side": "single", "copies": 1, "scaling": "fit", "orientation": "auto", "page_selection_mode": "all"},
+        )
+        tx_st = client.post(
+            f"/api/payments/jobs/{st_job['id']}/initiate",
+            headers={"X-Kiosk-Session": st_sess},
+            json={"method": "upi_qr"},
+        ).json()
+        client.post(
+            f"/api/payments/transactions/{tx_st['transaction_ref']}/test-action",
+            headers={"X-Kiosk-Session": st_sess},
+            json={"outcome": "success"},
+        )
+        client.post(f"/api/jobs/{st_job['id']}/submit-print", headers={"X-Kiosk-Session": st_sess})
+
+        claim_st = client.get("/api/agent/next-job?kiosk_id=KIOSK-02", headers=k2_hdr).json()
+        assert claim_st["job"]["id"] == st_job["id"]
+
+        db = SessionLocal()
+        try:
+            q_row = db.query(PrintQueueItem).filter(PrintQueueItem.print_job_id == st_job["id"]).first()
+            q_row.started_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+            db.commit()
+        finally:
+            db.close()
+
+        reclaimed_st = client.get("/api/agent/next-job?kiosk_id=KIOSK-02", headers=k2_hdr).json()
+        assert reclaimed_st["job"]["id"] == st_job["id"]
+        client.post(
+            f"/api/agent/jobs/{st_job['id']}/status?kiosk_id=KIOSK-02",
+            headers=k2_hdr,
+            json={"printer_status": "completed", "os_spool_job_id": "101"},
+        )
     finally:
         os.environ.pop("KIOSK_PUBLIC_BASE_URL", None)
         os.environ["KIOSK_PRINTER_BACKEND"] = "virtual"

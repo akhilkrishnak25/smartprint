@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -130,13 +130,34 @@ def claim_next_job(
     if kiosk.queue_paused:
         return {"job": None}
 
+    now = datetime.now(timezone.utc)
     active_printing = (
         db.query(PrintQueueItem)
         .filter(PrintQueueItem.kiosk_id == kiosk.id, PrintQueueItem.status == "printing")
         .first()
     )
     if active_printing:
-        return {"job": None}
+        started_at = active_printing.started_at
+        if started_at is not None and started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=timezone.utc)
+        if started_at is not None and (now - started_at) > timedelta(minutes=3):
+            stale_job = active_printing.print_job
+            if active_printing.attempts >= 3 or (stale_job and stale_job.files_cleaned_up):
+                active_printing.status = "failed"
+                active_printing.last_error = "Printing timed out on kiosk controller."
+                active_printing.finished_at = now
+                if stale_job:
+                    transition_job_status(stale_job, JobStatus.FAILED, reason=active_printing.last_error)
+            else:
+                active_printing.status = "waiting"
+                active_printing.queued_at = now
+                active_printing.last_error = "Recovered stale printing lock after controller timeout."
+                if stale_job and stale_job.status == JobStatus.PRINTING:
+                    stale_job.status = JobStatus.QUEUED
+                    stale_job.failure_reason = active_printing.last_error
+            db.commit()
+        else:
+            return {"job": None}
 
     item = (
         db.query(PrintQueueItem)
