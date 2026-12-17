@@ -419,6 +419,64 @@ def test_permanent_qr_multi_kiosk_isolation_and_connectivity_recovery(client):
         )
         assert done2.status_code == 200
         assert done2.json()["job_status"] == "completed"
+
+        # Simulate poisoned/missing-file job (e.g. use_adjusted_version=True, adjusted_pdf_path=None):
+        # must return 410 (never 500) and permanent download_failed must mark FAILED instead of looping forever.
+        ms_sess = client.post("/api/kiosk/session", json={"source_mode": "mobile", "kiosk_id": "KIOSK-02"}).json()["session_id"]
+        ms_job = client.post(
+            "/api/documents/upload",
+            headers={"X-Kiosk-Session": ms_sess},
+            files=[("files", ("missing.pdf", _pdf_bytes("Poison"), "application/pdf"))],
+        ).json()
+        client.post(
+            f"/api/jobs/{ms_job['id']}/settings",
+            headers={"X-Kiosk-Session": ms_sess},
+            json={"paper_size": "A4", "color_mode": "bw", "print_side": "single", "copies": 1, "scaling": "fit", "orientation": "auto", "page_selection_mode": "all"},
+        )
+        tx_ms = client.post(
+            f"/api/payments/jobs/{ms_job['id']}/initiate",
+            headers={"X-Kiosk-Session": ms_sess},
+            json={"method": "upi_qr"},
+        ).json()
+        client.post(
+            f"/api/payments/transactions/{tx_ms['transaction_ref']}/test-action",
+            headers={"X-Kiosk-Session": ms_sess},
+            json={"outcome": "success"},
+        )
+        client.post(f"/api/jobs/{ms_job['id']}/submit-print", headers={"X-Kiosk-Session": ms_sess})
+
+        from app.database import SessionLocal
+        from app.models import PrintJob
+
+        db = SessionLocal()
+        try:
+            row = db.query(PrintJob).filter(PrintJob.id == ms_job["id"]).first()
+            row.use_adjusted_version = True
+            row.adjusted_pdf_path = None
+            row.working_pdf_path = None
+            row.print_ready_pdf_path = None
+            row.files_cleaned_up = True
+            db.commit()
+        finally:
+            db.close()
+
+        claim_ms = client.get("/api/agent/next-job?kiosk_id=KIOSK-02", headers=k2_hdr).json()
+        assert claim_ms["job"]["id"] == ms_job["id"]
+
+        doc_410 = client.get(f"/api/agent/jobs/{ms_job['id']}/document?kiosk_id=KIOSK-02", headers=k2_hdr)
+        assert doc_410.status_code == 410
+
+        perm_fail = client.post(
+            f"/api/agent/jobs/{ms_job['id']}/status?kiosk_id=KIOSK-02",
+            headers=k2_hdr,
+            json={"printer_status": "download_failed", "failure_reason": "HTTP 410: Job document files unavailable."},
+        )
+        assert perm_fail.status_code == 200
+        assert perm_fail.json()["job_status"] == "failed"
+
+        # Queue is now unblocked
+        next_empty = client.get("/api/agent/next-job?kiosk_id=KIOSK-02", headers=k2_hdr).json()
+        assert next_empty["job"] is None
     finally:
         os.environ.pop("KIOSK_PUBLIC_BASE_URL", None)
         os.environ["KIOSK_PRINTER_BACKEND"] = "virtual"

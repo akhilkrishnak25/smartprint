@@ -5,6 +5,7 @@ import io
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -604,6 +605,13 @@ def retry_failed_job(
         raise HTTPException(status_code=400, detail="Only failed jobs are eligible for retry.")
     if job.payment_status != "paid":
         raise HTTPException(status_code=400, detail="Cannot retry an unpaid job.")
+    if job.files_cleaned_up or not any(
+        p and Path(p).is_file() for p in (job.adjusted_pdf_path, job.working_pdf_path, job.print_ready_pdf_path)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Document files for this job are no longer available for retry.",
+        )
 
     enqueue_paid_job(db, job, is_retry=True)
     record_audit(

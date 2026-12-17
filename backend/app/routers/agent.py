@@ -189,8 +189,24 @@ def download_job_print_ready_pdf(
     if not job or job.payment_status != "paid":
         raise HTTPException(status_code=404, detail="Authorized print job not found for this kiosk.")
 
-    source_path = Path(job.adjusted_pdf_path if job.use_adjusted_version else job.working_pdf_path or "")
-    if not source_path.exists():
+    if job.files_cleaned_up:
+        raise HTTPException(status_code=410, detail="Job document files unavailable.")
+
+    if job.print_ready_pdf_path:
+        cached_ready = Path(job.print_ready_pdf_path)
+        if cached_ready.exists() and cached_ready.is_file():
+            return FileResponse(path=str(cached_ready), media_type="application/pdf")
+
+    candidates = (
+        [job.adjusted_pdf_path, job.working_pdf_path]
+        if job.use_adjusted_version
+        else [job.working_pdf_path]
+    )
+    source_path = next(
+        (Path(p) for p in candidates if p and Path(p).exists() and Path(p).is_file()),
+        None,
+    )
+    if source_path is None:
         raise HTTPException(status_code=410, detail="Job document files unavailable.")
 
     selected = [
@@ -198,6 +214,9 @@ def download_job_print_ready_pdf(
         for p in sorted(job.pages, key=lambda x: x.display_order)
         if p.is_selected
     ]
+    if not selected:
+        raise HTTPException(status_code=400, detail="No printable pages selected for this job.")
+
     session_dir = session_manager.get_session_dir(job.session_id)
     print_ready_path = session_dir / "print_ready" / f"{job.id}_final.pdf"
     print_ready_path.parent.mkdir(parents=True, exist_ok=True)
@@ -239,12 +258,28 @@ def report_agent_job_status(
         transition_job_status(job, JobStatus.COMPLETED)
         cleanup_job_files(db, job, reason="remote_agent_completed")
     elif payload.printer_status == "download_failed":
-        # Preserve paid job safely in queue so controller or admin can retry cleanly without double charge
-        if item:
-            item.status = "waiting"
-            item.last_error = payload.failure_reason or "Transient download failure; re-queued."
-        job.status = JobStatus.QUEUED
-        job.failure_reason = payload.failure_reason or "Document download failed; awaiting retry."
+        reason_l = (payload.failure_reason or "").lower()
+        is_permanent = (
+            bool(job.files_cleaned_up)
+            or any(tok in reason_l for tok in ("410", "404", "400", "unavailable"))
+            or (item is not None and item.attempts >= 3)
+        )
+        if is_permanent:
+            fail_msg = payload.failure_reason or "Document download failed permanently."
+            if item:
+                item.status = "failed"
+                item.last_error = fail_msg
+                item.finished_at = datetime.now(timezone.utc)
+            transition_job_status(job, JobStatus.FAILED, reason=fail_msg)
+        else:
+            # Preserve paid job safely in queue so controller can retry without double charge,
+            # moving it behind healthy waiting jobs so it never causes head-of-line blocking.
+            if item:
+                item.status = "waiting"
+                item.queued_at = datetime.now(timezone.utc)
+                item.last_error = payload.failure_reason or "Transient download failure; re-queued."
+            job.status = JobStatus.QUEUED
+            job.failure_reason = payload.failure_reason or "Document download failed; awaiting retry."
     elif payload.printer_status == "failed":
         if item:
             item.status = "failed"
