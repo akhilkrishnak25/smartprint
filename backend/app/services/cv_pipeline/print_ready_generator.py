@@ -90,8 +90,12 @@ def build_cv_print_ready_pdf(
                 target_w, target_h = _resolve_target_box(float(iw), float(ih), paper_size, orientation)
                 out_page = out_doc.new_page(width=target_w, height=target_h)
 
-                avail_w = max(20.0, target_w - 2.0 * margin_pt)
-                avail_h = max(20.0, target_h - 2.0 * margin_pt)
+                img_ratio = max(float(iw), float(ih)) / max(1.0, min(float(iw), float(ih)))
+                target_ratio = max(target_w, target_h) / max(1.0, min(target_w, target_h))
+                eff_margin = 0.0 if abs(img_ratio - target_ratio) <= 0.03 else margin_pt
+
+                avail_w = max(20.0, target_w - 2.0 * eff_margin)
+                avail_h = max(20.0, target_h - 2.0 * eff_margin)
                 scale = min(avail_w / max(1.0, float(iw)), avail_h / max(1.0, float(ih)))
                 if scaling == "actual":
                     # Map 300 DPI equivalent points -> paper, clamped cleanly inside target

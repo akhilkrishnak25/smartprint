@@ -121,8 +121,11 @@ def test_stage1_edge_and_corner_detection_scenarios():
 
         crop = auto_crop_document(bgr, corners)
         assert crop.cropped, f"{name}: expected crop to execute"
-        # Cropped background percentage along outer borders should drop near zero
-        assert crop.image.shape[0] > 300 and crop.image.shape[1] > 200
+        # Cropped output must preserve sharp resolution and snap cleanly to exact A4 proportions (1.4142)
+        ch, cw = crop.image.shape[:2]
+        assert ch > 300 and cw > 200
+        a4_ratio = max(ch, cw) / max(1, min(ch, cw))
+        assert abs(a4_ratio - 1.4142) <= 0.02, f"{name}: expected A4 ratio ~1.4142, got {a4_ratio:.4f}"
 
 
 def test_stage1_manual_crop_and_enhancements_and_quality():

@@ -33,13 +33,19 @@ def order_corners(pts: np.ndarray | List[List[float]]) -> np.ndarray:
     return cyc_arr
 
 
+A4_ASPECT_RATIO = 297.0 / 210.0  # 1.41421356...
+
+
 def _estimate_target_size(
     quad: np.ndarray,
     img_shape: Tuple[int, int],
+    *,
+    snap_to_a4: bool = True,
 ) -> Tuple[int, int]:
     """
-    Estimate natural aspect-preserving width/height from the four corners,
-    using perspective-corrected focal estimation when trapezoid foreshortening exists.
+    Estimate sharp target output dimensions from the four corners, snapping
+    standard document sheets directly to exact A4 proportions (1 : 1.4142)
+    while preserving natural resolution.
     """
     tl, tr, br, bl = quad
     top_w = float(np.linalg.norm(tr - tl))
@@ -50,20 +56,16 @@ def _estimate_target_size(
     out_w = max(top_w, bot_w)
     out_h = max(left_h, right_h)
 
-    # Adjust aspect ratio slightly using geometric focal ratio for heavily tilted photos
-    h_img, w_img = img_shape[:2]
-    cx, cy = 0.5 * w_img, 0.5 * h_img
-    if abs(top_w - bot_w) > 0.08 * out_w or abs(left_h - right_h) > 0.08 * out_h:
-        # Blend max edge with average opposing edge to reduce vertical foreshortening
-        w_blend = 0.65 * out_w + 0.35 * min(top_w, bot_w)
-        h_blend = 0.65 * out_h + 0.35 * min(left_h, right_h)
-        # Preserve longer side resolution while improving proportions
-        if out_w >= out_h:
-            ratio = h_blend / max(1.0, w_blend)
-            out_h = out_w * ratio
-        else:
-            ratio = w_blend / max(1.0, h_blend)
-            out_w = out_h * ratio
+    mean_w = 0.5 * (top_w + bot_w)
+    mean_h = 0.5 * (left_h + right_h)
+    raw_aspect = max(mean_w, mean_h) / max(1.0, min(mean_w, mean_h))
+
+    if snap_to_a4 and 1.0 <= raw_aspect <= 1.95:
+        long_px = max(240, int(round(max(out_w, out_h))))
+        short_px = max(170, int(round(float(long_px) / A4_ASPECT_RATIO)))
+        if out_h >= out_w:
+            return short_px, long_px
+        return long_px, short_px
 
     return max(64, int(round(out_w))), max(64, int(round(out_h)))
 

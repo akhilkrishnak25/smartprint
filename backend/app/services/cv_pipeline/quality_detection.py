@@ -95,16 +95,16 @@ def assess_document_quality(
             "Missing or uncertain document boundaries: please inspect or adjust the 4 corners before cropping."
         )
 
-    # Check if ink touches the very edge on cropped images (possible clipped text)
+    # Check if genuinely clipped dark text touches outer 0.4% crop border across multiple edges
     crop_clipped = False
     if cropped:
         ph, pw = gray_probe.shape
-        margin = max(3, int(round(min(ph, pw) * 0.008)))
-        dark_mask = gray_probe < 140
-        top_hit = float(np.mean(dark_mask[:margin, :])) > 0.18
-        bot_hit = float(np.mean(dark_mask[-margin:, :])) > 0.18
-        left_hit = float(np.mean(dark_mask[:, :margin])) > 0.18
-        right_hit = float(np.mean(dark_mask[:, -margin:])) > 0.18
+        margin = max(2, int(round(min(ph, pw) * 0.004)))
+        dark_mask = gray_probe < 95
+        top_hit = float(np.mean(dark_mask[:margin, :])) > 0.28
+        bot_hit = float(np.mean(dark_mask[-margin:, :])) > 0.28
+        left_hit = float(np.mean(dark_mask[:, :margin])) > 0.28
+        right_hit = float(np.mean(dark_mask[:, -margin:])) > 0.28
         if sum([top_hit, bot_hit, left_hit, right_hit]) >= 2:
             crop_clipped = True
             warnings.append(
