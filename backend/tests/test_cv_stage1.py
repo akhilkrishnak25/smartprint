@@ -334,3 +334,82 @@ def test_a4_canvas_fitting_preserves_aspect_without_stretching():
             assert tuple(int(v) for v in res.image[2, A4_WIDTH_PX // 2]) == (255, 255, 255)
         if res.x_offset_px >= 5:
             assert tuple(int(v) for v in res.image[A4_HEIGHT_PX // 2, 2]) == (255, 255, 255)
+
+
+def test_tilted_blue_tinted_wooden_table_a4_scan_removes_cast_and_white_bars(client):
+    """
+    Reproduce Screenshot 1-3: steeply tilted A4 sheet on a wooden table with
+    blue color cast and small text. Verifies:
+    1. 3D projective aspect recovery avoids squashing A4 into a square (no excessive top/bottom bars)
+    2. Color Enhanced default neutralizes blue tint (B-R cast removed) and boosts contrast
+    3. Final A4 canvas is 2480x3508 @ 300 DPI with the sheet filling the A4 frame naturally.
+    """
+    import math
+
+    img_w, img_h = 900, 1500
+    bg = np.full((img_h, img_w, 3), (155, 185, 205), dtype=np.uint8)  # Warm wooden desk BGR
+    pw, ph = 840, 1188  # True A4 1 : 1.4142
+    sheet = np.full((ph, pw, 3), (228, 204, 188), dtype=np.uint8)  # Blue-tinted paper BGR [228,204,188]
+    cv2.putText(sheet, "GMRIT University Project Abstract", (55, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.05, (65, 65, 72), 2)
+    for y in range(180, 1080, 48):
+        cv2.putText(sheet, "Small 8pt body text line for readability check 12345.", (60, y), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (70, 72, 78), 1)
+    cv2.rectangle(sheet, (60, 1090), (260, 1150), (190, 95, 30), 2)  # Blue logo/box
+
+    # Project 3D tilted A4 sheet (pitch=42 deg, roll=4 deg, yaw=4 deg)
+    f = 1250.0
+    p_rad, r_rad, y_rad = map(math.radians, (42.0, 4.0, 4.0))
+    Rx = np.array([[1, 0, 0], [0, math.cos(p_rad), -math.sin(p_rad)], [0, math.sin(p_rad), math.cos(p_rad)]])
+    Ry = np.array([[math.cos(y_rad), 0, math.sin(y_rad)], [0, 1, 0], [-math.sin(y_rad), 0, math.cos(y_rad)]])
+    Rz = np.array([[math.cos(r_rad), -math.sin(r_rad), 0], [math.sin(r_rad), math.cos(r_rad), 0], [0, 0, 1]])
+    c3 = np.array([[-105, -148.5, 0], [105, -148.5, 0], [105, 148.5, 0], [-105, 148.5, 0]], dtype=np.float64)
+    cam = ((c3 @ Rz.T) @ Ry.T) @ Rx.T + np.array([0.0, 45.0, 430.0])
+    dst_pts = np.array([[f * c[0] / c[2] + img_w / 2, f * c[1] / c[2] + img_h / 2] for c in cam], dtype=np.float32)
+
+    src_pts = np.array([[0, 0], [pw - 1, 0], [pw - 1, ph - 1], [0, ph - 1]], dtype=np.float32)
+    M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    warped = cv2.warpPerspective(sheet, M, (img_w, img_h))
+    mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.round(dst_pts).astype(np.int32)], 255)
+    comp = np.where(mask[:, :, None] > 0, warped, bg)
+
+    sess = client.post("/api/kiosk/session", json={"source_mode": "mobile"}).json()["session_id"]
+    headers = {"X-Kiosk-Session": sess}
+    buf = io.BytesIO()
+    Image.fromarray(cv2.cvtColor(comp, cv2.COLOR_BGR2RGB)).save(buf, format="JPEG", quality=92)
+    up = client.post("/api/documents/upload", headers=headers, files={"files": ("wooden_blue.jpg", buf.getvalue(), "image/jpeg")})
+    assert up.status_code == 200
+    job = up.json()
+    job_id = job["id"]
+    page_id = job["pages"][0]["id"]
+
+    cv_res = client.get(f"/api/cv/jobs/{job_id}", headers=headers)
+    assert cv_res.status_code == 200
+    p0 = cv_res.json()["state"]["pages"][0]
+    assert p0["edge_detected"] is True
+    assert p0["enhancement"]["mode"] == "color_enhanced"
+    assert p0["quality"]["is_low_contrast"] is False
+
+    # A4 output fills height cleanly (no large white bars above/below)
+    a4_meta = p0["a4_output"]
+    assert a4_meta["width_px"] == 2480 and a4_meta["height_px"] == 3508
+    assert a4_meta["content_height_px"] >= 3100, f"Excessive vertical white margin: content_h={a4_meta['content_height_px']}"
+
+    # Verify blue cast is neutralized on paper background
+    a4_img_res = client.get(f"/api/cv/jobs/{job_id}/pages/{page_id}/image?kind=a4", headers=headers)
+    assert a4_img_res.status_code == 200
+    a4_bgr = cv2.imdecode(np.frombuffer(a4_img_res.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+    med_paper = np.median(a4_bgr[350:550, 300:700].reshape(-1, 3), axis=0)
+    assert abs(float(med_paper[0]) - float(med_paper[2])) < 14.0, f"Blue cast persisted: {med_paper}"
+    assert float(np.mean(med_paper)) > 232.0, f"Paper too dark: {med_paper}"
+
+
+def test_1point_tilted_phone_photo_does_not_overshoot_aspect():
+    """
+    Regression test for real 720x1280 1-point perspective phone photo where top/bottom edges
+    are nearly horizontal (tiny n2[2] ~ 0.003). Must recover A4 (~1.414) instead of ~2.14.
+    """
+    from app.services.cv_pipeline.perspective_correction import _recover_projective_hw_ratio
+
+    quad = np.array([[122, 483], [544, 480], [680, 1126], [2, 1134]], dtype=np.float32)
+    hw = _recover_projective_hw_ratio(quad, (1280, 720))
+    assert abs(hw - 1.4142) < 0.05, f"Expected A4 ~1.4142, got {hw:.4f}"

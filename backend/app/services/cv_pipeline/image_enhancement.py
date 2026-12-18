@@ -40,31 +40,74 @@ def _apply_clahe_lab(bgr: np.ndarray, clip_limit: float = 2.0) -> np.ndarray:
     return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
 
 
-def _normalize_paper_lighting(bgr: np.ndarray, strength: float = 0.45) -> np.ndarray:
+def _white_balance_paper(bgr: np.ndarray) -> np.ndarray:
     """
-    Gently lift uneven shadows in the luminance channel using smooth illumination division
-    while preserving natural paper colors, stamps, signatures, and photos.
+    Neutralize cool blue or warm yellow lighting casts on paper using bright,
+    low-saturation paper-background pixels while preserving logos, photos, and ink.
+    """
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gray = hsv[:, :, 2]
+    sat = hsv[:, :, 1]
+    bright_thresh = max(105.0, float(np.percentile(gray, 60)))
+    paper_mask = (gray >= bright_thresh) & (sat <= 85)
+    if int(np.count_nonzero(paper_mask)) < 80:
+        paper_mask = gray >= bright_thresh
+
+    pixels = bgr[paper_mask]
+    if pixels.size < 30:
+        return bgr
+
+    med = np.median(pixels, axis=0).astype(np.float32)
+    med = np.maximum(med, 24.0)
+    target = float(min(248.0, max(med[0], med[1], med[2]) * 1.02))
+    gains = np.clip(target / med, 0.75, 1.38)
+    balanced = np.clip(bgr.astype(np.float32) * gains[None, None, :], 0, 255).astype(np.uint8)
+    return balanced
+
+
+def _normalize_paper_lighting(bgr: np.ndarray, strength: float = 0.78) -> np.ndarray:
+    """
+    Lift uneven shadows AND local color casts across the sheet by dividing each channel
+    by a dilated-and-blurred local paper illumination surface, while keeping logos,
+    stamps, diagrams, and dark text crisp.
+    """
+    h, w = bgr.shape[:2]
+    k = max(25, (min(h, w) // 7) | 1)
+    # Dilate out dark text/lines per channel before estimating smooth background light
+    dilated = cv2.dilate(bgr, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    bg = cv2.GaussianBlur(dilated, (k, k), 0).astype(np.float32)
+    bg = np.maximum(bg, 18.0)
+    norm_bgr = np.clip((bgr.astype(np.float32) / bg) * 252.0, 0, 255)
+    blended = np.clip((1.0 - strength) * bgr.astype(np.float32) + strength * norm_bgr, 0, 255).astype(np.uint8)
+    return blended
+
+
+def _stretch_document_contrast(bgr: np.ndarray, strength: float = 0.85) -> np.ndarray:
+    """
+    Anchor dark ink black point and bright paper white point in luminance
+    so faded or low-contrast small text becomes crisp and paper background
+    reaches clean natural white without clipping photos or logos.
     """
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
-    h, w = l_ch.shape
-    k = max(21, (min(h, w) // 8) | 1)
-    # Dilation suppresses dark text ink before Gaussian blur estimates paper illumination
-    dilated = cv2.dilate(l_ch, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    bg = cv2.GaussianBlur(dilated, (k, k), 0).astype(np.float32)
-    bg = np.maximum(bg, 16.0)
-    norm_l = np.clip((l_ch.astype(np.float32) / bg) * 242.0, 0, 255)
-    blended_l = np.clip((1.0 - strength) * l_ch.astype(np.float32) + strength * norm_l, 0, 255).astype(np.uint8)
-    return cv2.cvtColor(cv2.merge((blended_l, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+    p2, p70 = np.percentile(l_ch, [2.0, 70.0])
+    if p70 - p2 < 12.0:
+        return bgr
+    low = min(float(p2), 110.0)
+    high = max(float(p70), low + 28.0)
+    l_f = l_ch.astype(np.float32)
+    stretched = np.clip(((l_f - low) / (high - low)) * 246.0 + 7.0, 0, 255)
+    l_out = np.clip((1.0 - strength) * l_f + strength * stretched, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(cv2.merge((l_out, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
 
 
 def _reduce_noise(bgr: np.ndarray) -> np.ndarray:
     # Edge-preserving bilateral filter preserves crisp character strokes cleanly at CPU speed
-    return cv2.bilateralFilter(bgr, d=5, sigmaColor=36, sigmaSpace=36)
+    return cv2.bilateralFilter(bgr, d=5, sigmaColor=30, sigmaSpace=30)
 
 
 def _sharpen_text(bgr: np.ndarray, amount: float = 0.55) -> np.ndarray:
-    blurred = cv2.GaussianBlur(bgr, (0, 0), sigmaX=1.2)
+    blurred = cv2.GaussianBlur(bgr, (0, 0), sigmaX=1.05)
     sharpened = cv2.addWeighted(bgr, 1.0 + amount, blurred, -amount, 0)
     return sharpened
 
@@ -72,9 +115,9 @@ def _sharpen_text(bgr: np.ndarray, amount: float = 0.55) -> np.ndarray:
 def enhance_document_image(bgr: np.ndarray, options: EnhancementOptions) -> np.ndarray:
     """
     Apply OpenCV enhancement pipeline supporting:
-    - original (plus optional slider/denoise tweaks)
-    - color_enhanced (background cleanup + LAB CLAHE + sharpen)
-    - grayscale (balanced monochrome scan + CLAHE + sharpen)
+    - original (preserves natural camera colors + optional slider/denoise tweaks)
+    - color_enhanced (white balance + shadow/color-cast removal + contrast stretch + CLAHE + sharpen)
+    - grayscale (white balance + balanced monochrome scan + CLAHE + sharpen)
     - black_white (illumination cleanup + adaptive thresholding)
     """
     out = bgr.copy()
@@ -87,26 +130,30 @@ def enhance_document_image(bgr: np.ndarray, options: EnhancementOptions) -> np.n
         return out
 
     if options.mode == "color_enhanced":
+        out = _white_balance_paper(out)
         if options.normalize_background:
-            out = _normalize_paper_lighting(out, strength=0.45)
+            out = _normalize_paper_lighting(out, strength=0.78)
         if options.clahe:
-            out = _apply_clahe_lab(out, clip_limit=1.8)
+            out = _apply_clahe_lab(out, clip_limit=1.4)
+        out = _stretch_document_contrast(out, strength=0.85)
         out = _apply_brightness_contrast(out, options.brightness, options.contrast)
         if options.sharpen:
-            out = _sharpen_text(out, amount=0.45)
+            out = _sharpen_text(out, amount=0.52)
         return out
 
     if options.mode == "grayscale":
+        out = _white_balance_paper(out)
         if options.normalize_background:
-            out = _normalize_paper_lighting(out, strength=0.55)
+            out = _normalize_paper_lighting(out, strength=0.76)
+        out = _stretch_document_contrast(out, strength=0.60)
         gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
         if options.clahe:
-            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            clahe = cv2.createCLAHE(clipLimit=1.9, tileGridSize=(8, 8))
             gray = clahe.apply(gray)
         gray_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         gray_bgr = _apply_brightness_contrast(gray_bgr, options.brightness, options.contrast)
         if options.sharpen:
-            gray_bgr = _sharpen_text(gray_bgr, amount=0.5)
+            gray_bgr = _sharpen_text(gray_bgr, amount=0.52)
         return gray_bgr
 
     if options.mode == "black_white":

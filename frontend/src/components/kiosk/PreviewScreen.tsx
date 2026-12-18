@@ -72,6 +72,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
   }, [sessionId, job.id]);
 
   useEffect(() => {
+    if (version === 'adjusted' && cvLoading) return;
     let cancelled = false;
     const created: string[] = [];
 
@@ -133,7 +134,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
       created.forEach((u) => URL.revokeObjectURL(u));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, job.id, version, job.pages.length, cvRevision]);
+  }, [sessionId, job.id, version, job.pages.length, cvRevision, cvLoading]);
 
   const syncPages = async (
     selectedIds: number[],

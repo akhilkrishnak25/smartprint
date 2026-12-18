@@ -501,7 +501,7 @@ def _init_or_load_job_cv_state(db: Session, session_id: str, job: PrintJob) -> d
         for db_page in ordered_pages:
             pdf_info = inspected.get(db_page.page_number)
             is_digital = bool(pdf_info.is_digital_vector) if pdf_info else False
-            default_opts = EnhancementOptions(mode="original")
+            default_opts = EnhancementOptions(mode="original" if is_digital else "color_enhanced")
             p_state = _process_single_page_stage1(
                 db_page,
                 working_pdf,

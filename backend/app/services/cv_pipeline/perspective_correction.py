@@ -36,6 +36,80 @@ def order_corners(pts: np.ndarray | List[List[float]]) -> np.ndarray:
 A4_ASPECT_RATIO = 297.0 / 210.0  # 1.41421356...
 
 
+def _recover_projective_hw_ratio(
+    quad: np.ndarray,
+    img_shape: Tuple[int, int],
+) -> float:
+    """
+    Recover the true physical height/width aspect ratio of a tilted planar rectangle
+    using 3D camera projective geometry (Zhang's orthogonality constraints) with a
+    conservative 1-point perspective foreshortening fallback so angled phone shots
+    do not collapse portrait A4 pages into squashed squares, while non-A4 items
+    keep their true proportions without stretching.
+    """
+    tl, tr, br, bl = [np.asarray(p, dtype=np.float64) for p in quad]
+    top_w = float(np.linalg.norm(tr - tl))
+    bot_w = float(np.linalg.norm(br - bl))
+    left_h = float(np.linalg.norm(bl - tl))
+    right_h = float(np.linalg.norm(br - tr))
+
+    mean_w = max(1.0, 0.5 * (top_w + bot_w))
+    mean_h = max(1.0, 0.5 * (left_h + right_h))
+    mean_hw = mean_h / mean_w
+
+    par_w = min(top_w, bot_w) / max(1.0, max(top_w, bot_w))
+    par_h = min(left_h, right_h) / max(1.0, max(left_h, right_h))
+
+    img_h, img_w = int(img_shape[0]), int(img_shape[1])
+    cx, cy = img_w / 2.0, img_h / 2.0
+    m1 = np.array([tl[0] - cx, tl[1] - cy, 1.0], dtype=np.float64)
+    m2 = np.array([tr[0] - cx, tr[1] - cy, 1.0], dtype=np.float64)
+    m4 = np.array([br[0] - cx, br[1] - cy, 1.0], dtype=np.float64)
+    m3 = np.array([bl[0] - cx, bl[1] - cy, 1.0], dtype=np.float64)
+
+    d2 = float(np.dot(m2, np.cross(m3, m4)))
+    d3 = float(np.dot(m3, np.cross(m2, m4)))
+
+    if abs(d2) > 1e-6 and abs(d3) > 1e-6:
+        k2 = float(np.dot(m1, np.cross(m3, m4))) / d2
+        k3 = float(np.dot(m1, np.cross(m2, m4))) / d3
+        n2 = k2 * m2 - m1
+        n3 = k3 * m3 - m1
+
+        max_dim = float(max(img_w, img_h))
+        denom = float(n2[2] * n3[2])
+        # Only solve focal length from 2-point orthogonality when BOTH axes have real perspective convergence;
+        # extreme asymmetry (e.g. level top/bottom edges in 1-point photos) makes cand_f2 amplify pixel noise.
+        nz_min = min(abs(n2[2]), abs(n3[2]))
+        nz_max = max(abs(n2[2]), abs(n3[2]), 1e-9)
+        if nz_min >= 0.015 and (nz_min / nz_max) >= 0.05 and abs(denom) > 1e-5:
+            cand_f2 = -float(n2[0] * n3[0] + n2[1] * n3[1]) / denom
+            if (0.60 * max_dim) ** 2 <= cand_f2 <= (2.4 * max_dim) ** 2:
+                w2 = float(n2[0] ** 2 + n2[1] ** 2 + cand_f2 * (n2[2] ** 2))
+                h2 = float(n3[0] ** 2 + n3[1] ** 2 + cand_f2 * (n3[2] ** 2))
+                if w2 > 1e-6 and h2 > 1e-6:
+                    hw_2pt = math.sqrt(h2 / w2)
+                    return float(np.clip(hw_2pt, 0.25, 4.0))
+
+        # 1-point tilted perspective (e.g. top & bottom edges nearly horizontal, tapered width):
+        # Use short-side invariant nominal phone focal length to recover foreshortened axis.
+        if min(par_w, par_h) < 0.94:
+            f2_nom = (1.28 * float(min(img_w, img_h))) ** 2
+            w2 = float(n2[0] ** 2 + n2[1] ** 2 + f2_nom * (n2[2] ** 2))
+            h2 = float(n3[0] ** 2 + n3[1] ** 2 + f2_nom * (n3[2] ** 2))
+            if w2 > 1e-6 and h2 > 1e-6:
+                hw_1pt = math.sqrt(h2 / w2)
+                # Blend smoothly with mean_hw while compensating foreshortening
+                hw_est = 0.35 * mean_hw + 0.65 * float(np.clip(hw_1pt, mean_hw * 0.75, mean_hw * 1.48))
+                if 1.22 <= hw_est <= 1.62:
+                    return A4_ASPECT_RATIO
+                if 1.22 <= (1.0 / max(hw_est, 1e-6)) <= 1.62:
+                    return 1.0 / A4_ASPECT_RATIO
+                return float(np.clip(hw_est, 0.25, 4.0))
+
+    return float(np.clip(mean_hw, 0.25, 4.0))
+
+
 def _estimate_target_size(
     quad: np.ndarray,
     img_shape: Tuple[int, int],
@@ -43,8 +117,8 @@ def _estimate_target_size(
     snap_to_a4: bool = False,
 ) -> Tuple[int, int]:
     """
-    Estimate sharp target output dimensions from the four corners while preserving
-    the document's natural proportions (never stretching or squeezing).
+    Estimate sharp target output dimensions from the four corners using 3D projective
+    aspect recovery so tilted document photographs are neither squashed nor stretched.
     """
     tl, tr, br, bl = quad
     top_w = float(np.linalg.norm(tr - tl))
@@ -52,19 +126,29 @@ def _estimate_target_size(
     left_h = float(np.linalg.norm(bl - tl))
     right_h = float(np.linalg.norm(br - tr))
 
-    out_w = max(top_w, bot_w)
-    out_h = max(left_h, right_h)
+    max_w = max(top_w, bot_w)
+    max_h = max(left_h, right_h)
+    hw_ratio = _recover_projective_hw_ratio(quad, img_shape)
 
     if snap_to_a4:
-        mean_w = 0.5 * (top_w + bot_w)
-        mean_h = 0.5 * (left_h + right_h)
-        raw_aspect = max(mean_w, mean_h) / max(1.0, min(mean_w, mean_h))
+        raw_aspect = max(hw_ratio, 1.0 / max(hw_ratio, 1e-6))
         if 1.0 <= raw_aspect <= 1.95:
-            long_px = max(240, int(round(max(out_w, out_h))))
-            short_px = max(170, int(round(float(long_px) / A4_ASPECT_RATIO)))
-            if out_h >= out_w:
-                return short_px, long_px
-            return long_px, short_px
+            hw_ratio = A4_ASPECT_RATIO if hw_ratio >= 1.0 else (1.0 / A4_ASPECT_RATIO)
+
+    if hw_ratio >= 1.0:
+        out_h = max(max_h, max_w * hw_ratio)
+        out_w = out_h / hw_ratio
+    else:
+        out_w = max(max_w, max_h / hw_ratio)
+        out_h = out_w * hw_ratio
+
+    # Cap extreme upscaling from tiny corner artifacts while keeping crisp resolution
+    longest = max(out_w, out_h)
+    max_allowed = float(max(2400, int(round(max(img_shape[:2]) * 1.6))))
+    if longest > max_allowed:
+        s = max_allowed / longest
+        out_w *= s
+        out_h *= s
 
     return max(64, int(round(out_w))), max(64, int(round(out_h)))
 

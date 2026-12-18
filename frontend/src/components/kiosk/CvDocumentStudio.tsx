@@ -63,10 +63,9 @@ const DOCRES_TASKS: Array<{ id: DocResTask; label: string; desc: string }> = [
 ];
 
 const ENHANCEMENT_MODES: Array<{ id: CvEnhancementMode; label: string; desc: string }> = [
-  { id: 'original', label: 'Original', desc: 'Untouched tones' },
-  { id: 'color_enhanced', label: 'Color Enhanced', desc: 'Shadow & contrast boost' },
-  { id: 'grayscale', label: 'Grayscale', desc: 'Balanced monochrome' },
-  { id: 'black_white', label: 'Black & White', desc: 'Crisp scanned text' },
+  { id: 'original', label: 'Original Colour', desc: 'Keep natural camera tones' },
+  { id: 'color_enhanced', label: 'Colour Enhanced', desc: 'White balance, shadow & contrast boost' },
+  { id: 'black_white', label: 'Black & White', desc: 'Crisp monochrome scanned text' },
 ];
 
 export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
@@ -96,7 +95,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
   const cornerStageRef = useRef<HTMLDivElement | null>(null);
 
   // Enhancement controls state
-  const [mode, setMode] = useState<CvEnhancementMode>('original');
+  const [mode, setMode] = useState<CvEnhancementMode>('color_enhanced');
   const [brightness, setBrightness] = useState(0);
   const [contrast, setContrast] = useState(1.0);
   const [denoise, setDenoise] = useState(false);
@@ -634,10 +633,10 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                 </div>
 
                 <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-slate-200 bg-slate-100 p-3">
-                  {croppedUrl ? (
+                  {enhancedUrl || croppedUrl ? (
                     <img
-                      src={croppedUrl}
-                      alt="Cropped output preview"
+                      src={enhancedUrl || croppedUrl || ''}
+                      alt="Perspective corrected document output"
                       className="max-h-[340px] w-auto rounded-lg border border-slate-300 bg-white shadow-xs object-contain"
                     />
                   ) : (
@@ -679,7 +678,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
           {!isDigitalPdf && (
             <>
               {/* Processing Modes */}
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 {ENHANCEMENT_MODES.map((m) => (
                   <button
                     key={m.id}
