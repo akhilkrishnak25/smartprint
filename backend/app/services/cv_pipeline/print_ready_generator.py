@@ -98,9 +98,10 @@ def build_cv_print_ready_pdf(
                 avail_h = max(20.0, target_h - 2.0 * eff_margin)
                 scale = min(avail_w / max(1.0, float(iw)), avail_h / max(1.0, float(ih)))
                 if scaling == "actual":
-                    # Map 300 DPI equivalent points -> paper, clamped cleanly inside target
-                    pt_w = float(iw) * (72.0 / 200.0)
-                    pt_h = float(ih) * (72.0 / 200.0)
+                    # Map 300 DPI A4 master (2480x3508) directly 1:1 to 210x297 mm points
+                    dpi_base = 300.0 if (iw, ih) in ((2480, 3508), (3508, 2480)) else 200.0
+                    pt_w = float(iw) * (72.0 / dpi_base)
+                    pt_h = float(ih) * (72.0 / dpi_base)
                     s_act = min(1.0, target_w / max(1.0, pt_w), target_h / max(1.0, pt_h))
                     draw_w, draw_h = pt_w * s_act, pt_h * s_act
                 else:

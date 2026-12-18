@@ -335,14 +335,32 @@ export async function resetCvPage(
   return res.json();
 }
 
+export async function rotateCvPage(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+  deltaDegrees: number = 90,
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/rotate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify({ delta_degrees: deltaDegrees }),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
 export async function fetchCvPageImageBlobUrl(
   sessionId: string,
   jobId: string,
   pageId: number,
-  kind: 'raw' | 'corners' | 'edges' | 'cropped' | 'enhanced' | 'opencv' | 'docres' | 'original',
+  kind: 'raw' | 'corners' | 'edges' | 'cropped' | 'enhanced' | 'opencv' | 'docres' | 'a4' | 'original',
+  options?: { display?: boolean; download?: boolean },
 ): Promise<string> {
+  const display = options?.display ?? true;
+  const download = options?.download ?? false;
   const res = await fetch(
-    `/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/image?kind=${kind}&display=true&t=${Date.now()}`,
+    `/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/image?kind=${kind}&display=${display ? 'true' : 'false'}&download=${download ? 'true' : 'false'}&t=${Date.now()}`,
     { headers: { 'X-Kiosk-Session': sessionId } },
   );
   if (!res.ok) await parseError(res);

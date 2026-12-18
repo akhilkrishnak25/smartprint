@@ -6,10 +6,14 @@ import {
   Download,
   Eye,
   FileText,
+  Printer,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Sliders,
   Sparkles,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   cropCvPage,
@@ -18,6 +22,7 @@ import {
   fetchCvPageImageBlobUrl,
   fetchDocResStatus,
   resetCvPage,
+  rotateCvPage,
   runDocResStage2,
   selectCvPreferredOutput,
 } from '../../api';
@@ -109,9 +114,11 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
   const [edgesUrl, setEdgesUrl] = useState<string | null>(null);
   const [croppedUrl, setCroppedUrl] = useState<string | null>(null);
   const [enhancedUrl, setEnhancedUrl] = useState<string | null>(null);
+  const [a4Url, setA4Url] = useState<string | null>(null);
   const [opencvUrl, setOpencvUrl] = useState<string | null>(null);
   const [docresUrl, setDocresUrl] = useState<string | null>(null);
   const [finalPdfUrl, setFinalPdfUrl] = useState<string | null>(null);
+  const [finalZoom, setFinalZoom] = useState(1.0);
 
   useEffect(() => {
     fetchDocResStatus().then(setDocresCaps).catch(() => null);
@@ -152,20 +159,23 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
           Math.abs((activeCvPage?.enhancement?.contrast ?? 1.0) - 1.0) >= 1e-3 ||
           Boolean(activeCvPage?.enhancement?.denoise);
 
-        const [rUrl, cUrl, enhUrl] = await Promise.all([
+        const [rUrl, cUrl, enhUrl, fittedA4Url] = await Promise.all([
           fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'raw'),
           isCropped ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'cropped') : Promise.resolve(null),
           isEnhModified || activeCvPage?.selected_output === 'docres'
             ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'enhanced')
             : Promise.resolve(null),
+          activeCvPage?.source_type !== 'digital_pdf'
+            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'a4').catch(() => null)
+            : Promise.resolve(null),
         ]);
         if (cancelled) {
-          [rUrl, cUrl, enhUrl].forEach((u) => {
+          [rUrl, cUrl, enhUrl, fittedA4Url].forEach((u) => {
             if (u) URL.revokeObjectURL(u);
           });
           return;
         }
-        [rUrl, cUrl, enhUrl].forEach((u) => {
+        [rUrl, cUrl, enhUrl, fittedA4Url].forEach((u) => {
           if (u) urls.push(u);
         });
         const resolvedCrop = cUrl || rUrl;
@@ -173,6 +183,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
         setRawUrl(rUrl);
         setCroppedUrl(resolvedCrop);
         setEnhancedUrl(resolvedEnh);
+        setA4Url(fittedA4Url || resolvedEnh);
       } catch {
         // Ignore transient asset fetch errors
       }
@@ -401,6 +412,47 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
       window.setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to download print-ready PDF.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadA4Image = async () => {
+    if (!activePage) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const blobUrl = await fetchCvPageImageBlobUrl(
+        sessionId,
+        job.id,
+        activePage.id,
+        isDigitalPdf ? 'raw' : 'a4',
+        { display: false, download: true },
+      );
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      const stem = (job.original_filename || job.id).replace(/\.[^/.]+$/, '');
+      a.download = `${stem}_p${activePage.page_number}_A4_300dpi.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to download A4 image.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRotateA4Page = async () => {
+    if (!activePage) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await rotateCvPage(sessionId, job.id, activePage.id, 90);
+      onUpdated(res.job, res.state);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to rotate document.');
     } finally {
       setBusy(false);
     }
@@ -946,53 +998,111 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
         </div>
       )}
 
-      {/* TAB 4 (Page 4): Final Print-Ready PDF Preview, Download & Print Handoff */}
+      {/* TAB 4 (Page 4): Final A4 Print-Ready Preview, Zoom, Rotate, Crop, Reprocess, Download & Print */}
       {tab === 'final_preview' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
             <div className="text-xs text-slate-600">
-              <strong className="text-slate-900">A4 Print-Ready Output</strong> •{' '}
-              {job.selected_pages_count} of {job.total_pages} page(s) selected • Aspect ratio &amp; orientation preserved
+              <strong className="text-slate-900">Final A4 Print-Ready Sheet</strong> •{' '}
+              {activeCvPage?.a4_output
+                ? `${activeCvPage.a4_output.width_mm}×${activeCvPage.a4_output.height_mm} mm (${activeCvPage.a4_output.width_px}×${activeCvPage.a4_output.height_px} px @ ${activeCvPage.a4_output.dpi} DPI)`
+                : '210×297 mm (2480×3508 px @ 300 DPI)'}{' '}
+              • {job.selected_pages_count} of {job.total_pages} page(s)
             </div>
             <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleRotateA4Page()}>
+                <RotateCw className="h-4 w-4" />
+                <span>Rotate 90°</span>
+              </Button>
+              {!isDigitalPdf && (
+                <>
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => setTab('processing')}>
+                    <Crop className="h-4 w-4" />
+                    <span>Adjust Crop</span>
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => void autoRedetectCrop()}>
+                    <RefreshCw className="h-4 w-4" />
+                    <span>Reprocess</span>
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleDownloadA4Image()}>
+                    <Download className="h-4 w-4" />
+                    <span>Download A4 PNG</span>
+                  </Button>
+                </>
+              )}
               <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleDownloadPdf()}>
                 <Download className="h-4 w-4" />
                 <span>Download PDF</span>
               </Button>
               <Button size="sm" variant="primary" disabled={busy || job.selected_pages_count === 0} onClick={onContinueToPrint}>
-                <span>Continue to Print Workflow →</span>
+                <Printer className="h-4 w-4" />
+                <span>Print Final Result →</span>
               </Button>
             </div>
           </div>
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-100 p-3">
-              <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Approved Page {activePage?.page_number || 1} Image Preview
-              </p>
-              {enhancedUrl || croppedUrl ? (
-                <img
-                  src={enhancedUrl || croppedUrl || ''}
-                  alt="Final print-ready page preview"
-                  className="max-h-[420px] w-auto rounded-lg border border-slate-300 bg-white shadow-sm object-contain"
-                />
-              ) : (
-                <p className="py-12 text-xs text-slate-500">Preparing page preview...</p>
-              )}
+            <div className="flex flex-col rounded-xl border border-slate-200 bg-slate-100 p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Final A4 Sheet Preview (Page {activePage?.page_number || 1})
+                </p>
+                <div className="flex items-center gap-1">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setFinalZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                    title="Zoom out"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => setFinalZoom(1.0)}
+                    className="min-w-11 rounded px-1.5 py-0.5 text-center text-[11px] font-bold tabular-nums text-slate-700 hover:bg-white"
+                    title="Reset zoom"
+                  >
+                    {Math.round(finalZoom * 100)}%
+                  </button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setFinalZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
+                    title="Zoom in"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+              <div className="flex h-[420px] items-center justify-center overflow-auto rounded-lg border border-slate-200 bg-slate-200/70 p-3">
+                {a4Url || enhancedUrl || croppedUrl ? (
+                  <img
+                    src={a4Url || enhancedUrl || croppedUrl || ''}
+                    alt="Final A4 fitted document preview"
+                    className="max-h-[390px] w-auto border border-slate-300 bg-white shadow-md object-contain transition-transform"
+                    style={{
+                      transform: `scale(${finalZoom})`,
+                      transformOrigin: 'center center',
+                    }}
+                  />
+                ) : (
+                  <p className="py-12 text-xs text-slate-500">Preparing A4 preview...</p>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-col">
               <p className="mb-2 text-center text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                A4 PDF Document Preview
+                Print-Ready A4 PDF (Exact Print Output)
               </p>
               {finalPdfUrl ? (
                 <iframe
                   src={finalPdfUrl}
                   title="Final Print-Ready PDF"
-                  className="h-[420px] w-full rounded-xl border border-slate-300 bg-white"
+                  className="h-[445px] w-full rounded-xl border border-slate-300 bg-white"
                 />
               ) : (
-                <div className="flex h-[420px] items-center justify-center rounded-xl border border-slate-200 bg-slate-100 text-xs text-slate-500">
+                <div className="flex h-[445px] items-center justify-center rounded-xl border border-slate-200 bg-slate-100 text-xs text-slate-500">
                   Building print-ready A4 PDF preview...
                 </div>
               )}

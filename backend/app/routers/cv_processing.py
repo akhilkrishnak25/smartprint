@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import PrintJob, PrintJobPage
 from app.routers.documents import serialize_job
+from app.services.cv_pipeline.a4_fitter import A4_DPI, fit_image_to_a4_canvas, save_a4_png
 from app.services.cv_pipeline.auto_crop import auto_crop_document, crop_with_manual_corners
 from app.services.cv_pipeline.corner_detection import CornerDetectionResult, detect_document_corners
 from app.services.cv_pipeline.docres_service import (
@@ -74,6 +75,10 @@ class DocResTaskRequest(BaseModel):
 
 class SelectOutputRequest(BaseModel):
     choice: Literal["original", "opencv", "docres"]
+
+
+class RotatePageRequest(BaseModel):
+    delta_degrees: int = Field(default=90)
 
 
 # --- Helpers ---
@@ -181,10 +186,53 @@ def _quality_to_dict(q: QualityReport) -> dict:
     }
 
 
+def _update_page_a4_output(
+    page_db: PrintJobPage,
+    dirs: Dict[str, Path],
+    source_bgr: np.ndarray,
+    *,
+    rotation_deg: int = 0,
+    update_preview: bool = True,
+) -> dict:
+    """
+    Proportionally fit the processed document image onto a 300 DPI A4 canvas
+    (2480 x 3508 px, pure white background, centered, Lanczos interpolation)
+    and sync the adjusted preview thumbnail without double-rotating downstream PDFs.
+    """
+    fit = fit_image_to_a4_canvas(source_bgr, rotation_deg=rotation_deg)
+    a4_path = dirs["adj"] / f"cv_a4_p{page_db.page_number}.png"
+    save_a4_png(fit.image, a4_path, dpi=A4_DPI)
+
+    if update_preview:
+        adj_preview_path = (
+            Path(page_db.adjusted_preview_path)
+            if page_db.adjusted_preview_path
+            else (dirs["prev"] / f"page_{page_db.page_number}_adj.png")
+        )
+        _save_png(fit.image, adj_preview_path, max_dim=850)
+        page_db.adjusted_preview_path = str(adj_preview_path)
+        # Rotation is baked upright onto the 2480x3508 A4 raster so print/PDF never double-rotates
+        page_db.user_rotation_deg = 0
+
+    return {
+        "width_px": fit.width_px,
+        "height_px": fit.height_px,
+        "dpi": fit.dpi,
+        "width_mm": fit.width_mm,
+        "height_mm": fit.height_mm,
+        "content_width_px": fit.content_width_px,
+        "content_height_px": fit.content_height_px,
+        "x_offset_px": fit.x_offset_px,
+        "y_offset_px": fit.y_offset_px,
+        "scale_factor": fit.scale_factor,
+        "rotation_deg": fit.rotation_deg,
+    }
+
+
 def _rebuild_adjusted_pdf(job: PrintJob, dirs: Dict[str, Path], state: dict) -> None:
     """
-    Sync processed Stage 1 CV outputs directly into `job.adjusted_pdf_path`
-    so preview PDFs and downstream payment/printing always use the approved version.
+    Sync processed Stage 1 CV outputs (final 2480x3508 A4 fitted raster images for photos/scans,
+    lossless vector preservation for digital PDFs) directly into `job.adjusted_pdf_path`.
     """
     if not job.working_pdf_path or not job.adjusted_pdf_path:
         return
@@ -199,18 +247,20 @@ def _rebuild_adjusted_pdf(job: PrintJob, dirs: Dict[str, Path], state: dict) -> 
 
     for db_page in ordered_pages:
         p_meta = pages_by_num.get(db_page.page_number)
+        a4_path = dirs["adj"] / f"cv_a4_p{db_page.page_number}.png"
         enh_path = dirs["adj"] / f"cv_enhanced_p{db_page.page_number}.png"
+        chosen_img = a4_path if a4_path.exists() else enh_path
         use_raster = (
             bool(p_meta)
             and p_meta.get("source_type") != "digital_pdf"
-            and p_meta.get("differs_from_original", False)
-            and enh_path.exists()
+            and p_meta.get("selected_output", "opencv") != "original"
+            and chosen_img.exists()
         )
         inputs.append(
             PrintPageInput(
                 page_number=db_page.page_number,
-                user_rotation_deg=0,  # Final print & inspect modal apply db_page.user_rotation_deg
-                processed_image_path=enh_path if use_raster else None,
+                user_rotation_deg=0,
+                processed_image_path=chosen_img if use_raster else None,
             )
         )
 
@@ -238,6 +288,7 @@ def _process_single_page_stage1(
     enh_opts: EnhancementOptions,
     manual_corners_norm: Optional[List[List[float]]] = None,
     force_no_crop: bool = False,
+    rotation_deg: int = 0,
 ) -> dict:
     raw_path = dirs["work"] / f"cv_raw_p{page_db.page_number}.png"
     edges_path = dirs["prev"] / f"cv_edges_p{page_db.page_number}.png"
@@ -376,19 +427,24 @@ def _process_single_page_stage1(
         _save_png(enhanced_bgr, opencv_path)
         shutil.copy2(opencv_path, enhanced_path)
 
-    _save_png(enhanced_bgr, adj_preview_path, max_dim=850)
+    if force_no_crop:
+        shutil.copy2(orig_preview_path, adj_preview_path)
+        page_db.user_rotation_deg = 0
+        a4_meta = _update_page_a4_output(page_db, dirs, enhanced_bgr, rotation_deg=0, update_preview=False)
+        differs = False
+    else:
+        a4_meta = _update_page_a4_output(page_db, dirs, enhanced_bgr, rotation_deg=rotation_deg, update_preview=True)
+        differs = True
 
     quality = assess_document_quality(enhanced_bgr, corner_result=c_res, cropped=cropped_flag, is_digital_pdf=False)
-    differs = cropped_flag or persp_flag or abs(skew) >= 0.5 or is_enh_modified
 
     page_db.perspective_applied = persp_flag
     page_db.skew_angle_deg = skew
     page_db.differs_from_original = differs
-    page_db.adjusted_preview_path = str(adj_preview_path)
     page_db.original_preview_path = str(orig_preview_path)
     if quality.warnings:
         page_db.margin_warning = quality.warnings[0]
-    page_db.processing_note = "; ".join(notes[:2]) if notes else "Ready"
+    page_db.processing_note = "; ".join(notes[:2]) if notes else "Fitted to A4 (2480×3508 @ 300 DPI)"
 
     return {
         "page_id": page_db.id,
@@ -403,6 +459,8 @@ def _process_single_page_stage1(
         "cropped": cropped_flag,
         "perspective_applied": persp_flag,
         "skew_angle_deg": skew,
+        "rotation_deg": a4_meta["rotation_deg"],
+        "a4_output": a4_meta,
         "enhancement": {
             "mode": enh_opts.mode,
             "brightness": enh_opts.brightness,
@@ -523,6 +581,7 @@ def update_page_crop(
             is_digital_pdf=(existing_p or {}).get("source_type") == "digital_pdf",
             enh_opts=enh_opts,
             manual_corners_norm=None if payload.auto else payload.corners_norm,
+            rotation_deg=int((existing_p or {}).get("rotation_deg", 0)),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -587,7 +646,8 @@ def enhance_page(
     opencv_path = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
     _save_png(enh_bgr, opencv_path)
     _save_png(enh_bgr, enhanced_path)
-    _save_png(enh_bgr, adj_preview_path, max_dim=900)
+    rotation_deg = int(existing_p.get("rotation_deg", 0))
+    a4_meta = _update_page_a4_output(page_db, dirs, enh_bgr, rotation_deg=rotation_deg, update_preview=True)
 
     is_enh_modified = (
         payload.mode != "original"
@@ -595,7 +655,7 @@ def enhance_page(
         or abs(payload.contrast - 1.0) >= 1e-3
         or payload.denoise
     )
-    differs = bool(existing_p.get("cropped") or existing_p.get("perspective_applied") or is_enh_modified)
+    differs = bool(existing_p.get("cropped") or existing_p.get("perspective_applied") or is_enh_modified or rotation_deg != 0 or a4_meta)
 
     c_res = CornerDetectionResult(
         detected=bool(existing_p.get("edge_detected", True)),
@@ -619,9 +679,9 @@ def enhance_page(
     }
     existing_p["selected_output"] = "opencv"
     existing_p["differs_from_original"] = differs
+    existing_p["a4_output"] = a4_meta
     existing_p["quality"] = _quality_to_dict(quality)
     page_db.differs_from_original = differs
-    page_db.adjusted_preview_path = str(adj_preview_path)
     if quality.warnings:
         page_db.margin_warning = quality.warnings[0]
 
@@ -730,7 +790,14 @@ def select_preferred_output(
         raise HTTPException(status_code=404, detail="Selected image variant unavailable.")
 
     _save_png(chosen_bgr, enhanced_path)
-    _save_png(chosen_bgr, adj_preview_path, max_dim=900)
+    rotation_deg = 0 if payload.choice == "original" else int(existing_p.get("rotation_deg", 0))
+    if payload.choice == "original":
+        _save_png(chosen_bgr, adj_preview_path, max_dim=850)
+        a4_meta = _update_page_a4_output(page_db, dirs, chosen_bgr, rotation_deg=0, update_preview=False)
+    else:
+        a4_meta = _update_page_a4_output(page_db, dirs, chosen_bgr, rotation_deg=rotation_deg, update_preview=True)
+        differs = True
+
     c_res = CornerDetectionResult(
         detected=bool(existing_p.get("edge_detected", True)),
         confidence=float(existing_p.get("confidence", 1.0)),
@@ -744,15 +811,74 @@ def select_preferred_output(
 
     existing_p["selected_output"] = payload.choice
     existing_p["differs_from_original"] = differs
+    existing_p["rotation_deg"] = rotation_deg
+    existing_p["a4_output"] = a4_meta
     existing_p["quality"] = _quality_to_dict(quality)
     page_db.differs_from_original = differs
-    page_db.adjusted_preview_path = str(adj_preview_path)
     page_db.processing_note = f"Selected output: {payload.choice}"
 
     _save_state(dirs["state_file"], state)
     _rebuild_adjusted_pdf(job, dirs, state)
     job.has_alignment_changes = any(p.get("differs_from_original", False) for p in state["pages"])
     job.use_adjusted_version = job.has_alignment_changes or payload.choice != "original"
+    db.commit()
+    db.refresh(job)
+    return {"job": serialize_job(job, db), "state": state}
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/rotate")
+def rotate_cv_page(
+    job_id: str,
+    page_id: int,
+    payload: RotatePageRequest,
+    session_id: str = Depends(require_kiosk_session),
+    db: Session = Depends(get_db),
+):
+    job = _get_job(db, job_id, session_id)
+    if job.payment_status == "paid":
+        raise HTTPException(status_code=400, detail="Cannot edit document after payment.")
+
+    page_db = next((p for p in job.pages if p.id == page_id), None)
+    if not page_db:
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    state = _init_or_load_job_cv_state(db, session_id, job)
+    dirs = _cv_dirs(session_id, job)
+    existing_p = next((p for p in state["pages"] if p["page_id"] == page_id), None)
+    if not existing_p:
+        raise HTTPException(status_code=404, detail="Page CV state not found.")
+
+    if existing_p.get("source_type") == "digital_pdf":
+        page_db.user_rotation_deg = (page_db.user_rotation_deg + payload.delta_degrees) % 360
+        db.commit()
+        db.refresh(job)
+        return {"job": serialize_job(job, db), "state": state}
+
+    enh_file = dirs["adj"] / f"cv_enhanced_p{page_db.page_number}.png"
+    crop_file = dirs["adj"] / f"cv_cropped_p{page_db.page_number}.png"
+    raw_file = dirs["work"] / f"cv_raw_p{page_db.page_number}.png"
+    src_file = next((p for p in (enh_file, crop_file, raw_file) if p.exists()), None)
+    if src_file is None:
+        raise HTTPException(status_code=404, detail="Processed document image unavailable.")
+
+    src_bgr = cv2.imread(str(src_file), cv2.IMREAD_COLOR)
+    if src_bgr is None:
+        raise HTTPException(status_code=404, detail="Processed document image unreadable.")
+
+    new_rot = (int(existing_p.get("rotation_deg", 0)) + payload.delta_degrees) % 360
+    a4_meta = _update_page_a4_output(page_db, dirs, src_bgr, rotation_deg=new_rot, update_preview=True)
+    existing_p["rotation_deg"] = new_rot
+    existing_p["a4_output"] = a4_meta
+    if existing_p.get("selected_output") == "original":
+        existing_p["selected_output"] = "opencv"
+    existing_p["differs_from_original"] = True
+    page_db.differs_from_original = True
+    page_db.processing_note = f"Rotated {new_rot}° and fitted to A4 (2480×3508 @ 300 DPI)"
+
+    _save_state(dirs["state_file"], state)
+    _rebuild_adjusted_pdf(job, dirs, state)
+    job.has_alignment_changes = any(p.get("differs_from_original", False) for p in state["pages"])
+    job.use_adjusted_version = True
     db.commit()
     db.refresh(job)
     return {"job": serialize_job(job, db), "state": state}
@@ -821,8 +947,9 @@ def get_docres_status():
 def get_cv_page_image(
     job_id: str,
     page_id: int,
-    kind: Literal["raw", "corners", "edges", "cropped", "enhanced", "opencv", "docres", "original"] = Query(default="enhanced"),
+    kind: Literal["raw", "corners", "edges", "cropped", "enhanced", "opencv", "docres", "a4", "original"] = Query(default="enhanced"),
     display: bool = Query(default=False),
+    download: bool = Query(default=False),
     session_id: str = Depends(require_kiosk_session),
     db: Session = Depends(get_db),
 ):
@@ -837,6 +964,7 @@ def get_cv_page_image(
     raw_file = dirs["work"] / f"cv_raw_p{page_db.page_number}.png"
     opencv_file = dirs["adj"] / f"cv_opencv_p{page_db.page_number}.png"
     enh_file = dirs["adj"] / f"cv_enhanced_p{page_db.page_number}.png"
+    a4_file = dirs["adj"] / f"cv_a4_p{page_db.page_number}.png"
     path_map = {
         "raw": raw_file,
         "original": Path(page_db.original_preview_path or "") if page_db.original_preview_path else raw_file,
@@ -846,6 +974,7 @@ def get_cv_page_image(
         "enhanced": enh_file,
         "opencv": opencv_file if opencv_file.exists() else enh_file,
         "docres": dirs["adj"] / f"cv_docres_p{page_db.page_number}.png",
+        "a4": a4_file if a4_file.exists() else enh_file,
     }
     target = path_map[kind]
 
@@ -867,24 +996,26 @@ def get_cv_page_image(
             raise HTTPException(status_code=404, detail=f"CV image '{kind}' unavailable.")
         target = raw_file
 
-    # Serve fast 850px display preview for browser UI without downscaling full-res print master
-    if display and kind in ("raw", "cropped", "enhanced", "opencv", "docres"):
+    # Serve fast 850px display preview for browser UI without downscaling full-res 2480x3508 print master
+    if display and not download and kind in ("raw", "cropped", "enhanced", "opencv", "docres", "a4"):
         disp_target = target.with_suffix(".disp.png")
         if not disp_target.exists() or disp_target.stat().st_mtime < target.stat().st_mtime:
             bgr = cv2.imread(str(target), cv2.IMREAD_COLOR)
             if bgr is not None and max(bgr.shape[:2]) > 850:
                 _save_png(bgr, disp_target, max_dim=850)
                 target = disp_target
-            elif bgr is not None:
-                # Already <= 850px; serve directly cleanly
-                pass
         else:
             target = disp_target
+
+    headers = {"Cache-Control": "no-store, no-cache, must-revalidate"}
+    if download:
+        stem = Path(job.original_filename or job.id).stem
+        headers["Content-Disposition"] = f'attachment; filename="{stem}_p{page_db.page_number}_{kind}_A4.png"'
 
     return FileResponse(
         path=str(target),
         media_type="image/png",
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        headers=headers,
     )
 
 
@@ -916,27 +1047,25 @@ def download_cv_final_print_pdf(
     inputs: List[PrintPageInput] = []
     for db_p in selected:
         p_meta = pages_by_num.get(db_p.page_number)
+        a4_path = dirs["adj"] / f"cv_a4_p{db_p.page_number}.png"
         enh_path = dirs["adj"] / f"cv_enhanced_p{db_p.page_number}.png"
+        chosen_img = a4_path if a4_path.exists() else enh_path
         use_raster = (
             job.use_adjusted_version
             and bool(p_meta)
             and p_meta.get("source_type") != "digital_pdf"
-            and p_meta.get("differs_from_original", False)
-            and enh_path.exists()
+            and p_meta.get("selected_output", "opencv") != "original"
+            and chosen_img.exists()
         )
         inputs.append(
             PrintPageInput(
                 page_number=db_p.page_number,
-                user_rotation_deg=db_p.user_rotation_deg,
-                processed_image_path=enh_path if use_raster else None,
+                user_rotation_deg=0 if (use_raster and a4_path.exists()) else db_p.user_rotation_deg,
+                processed_image_path=chosen_img if use_raster else None,
             )
         )
 
     out_pdf = session_manager.get_session_dir(session_id) / "print_ready" / f"{job.id}_cv_final.pdf"
-    if not any(inp.processed_image_path is not None for inp in inputs):
-        shutil.copy2(working_pdf, adjusted_pdf)
-        return
-
     build_cv_print_ready_pdf(
         source_pdf_path=working_pdf,
         output_pdf_path=out_pdf,

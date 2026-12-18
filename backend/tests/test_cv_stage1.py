@@ -10,6 +10,9 @@ import pymupdf as fitz
 from PIL import Image
 
 from app.services.cv_pipeline import (
+    A4_DPI,
+    A4_HEIGHT_PX,
+    A4_WIDTH_PX,
     EnhancementOptions,
     apply_perspective_correction,
     assess_document_quality,
@@ -19,6 +22,7 @@ from app.services.cv_pipeline import (
     detect_document_corners,
     detect_document_edges,
     enhance_document_image,
+    fit_image_to_a4_canvas,
     inspect_pdf_pages,
 )
 from app.services.cv_pipeline.print_ready_generator import PrintPageInput
@@ -121,11 +125,16 @@ def test_stage1_edge_and_corner_detection_scenarios():
 
         crop = auto_crop_document(bgr, corners)
         assert crop.cropped, f"{name}: expected crop to execute"
-        # Cropped output must preserve sharp resolution and snap cleanly to exact A4 proportions (1.4142)
+        # Cropped output must preserve sharp resolution and natural sheet proportions without stretching
         ch, cw = crop.image.shape[:2]
         assert ch > 300 and cw > 200
-        a4_ratio = max(ch, cw) / max(1, min(ch, cw))
-        assert abs(a4_ratio - 1.4142) <= 0.02, f"{name}: expected A4 ratio ~1.4142, got {a4_ratio:.4f}"
+        a4_fit = fit_image_to_a4_canvas(crop.image)
+        assert a4_fit.image.shape[:2] == (A4_HEIGHT_PX, A4_WIDTH_PX)
+        assert a4_fit.width_px == 2480 and a4_fit.height_px == 3508 and a4_fit.dpi == 300
+        # Aspect ratio of fitted content strictly matches cropped document without distortion
+        src_ratio = float(cw) / float(ch)
+        fit_ratio = float(a4_fit.content_width_px) / float(a4_fit.content_height_px)
+        assert abs(src_ratio - fit_ratio) <= 0.01, f"{name}: aspect distorted ({src_ratio:.4f} vs {fit_ratio:.4f})"
 
 
 def test_stage1_manual_crop_and_enhancements_and_quality():
@@ -238,11 +247,31 @@ def test_stage1_api_workflow_end_to_end(client):
     assert p0["cropped"] is True
     assert "quality" in p0
 
-    # Check visual assets exist
-    for kind in ("raw", "corners", "edges", "cropped", "enhanced", "original"):
+    # Check visual assets exist (including full 2480x3508 300 DPI A4 raster)
+    for kind in ("raw", "corners", "edges", "cropped", "enhanced", "a4", "original"):
         img_res = client.get(f"/api/cv/jobs/{job_id}/pages/{page_id}/image?kind={kind}", headers=headers)
         assert img_res.status_code == 200
         assert img_res.headers["content-type"] == "image/png"
+        if kind == "a4":
+            pil_a4 = Image.open(io.BytesIO(img_res.content))
+            assert pil_a4.size == (2480, 3508)
+            assert tuple(round(d) for d in pil_a4.info.get("dpi", (0, 0))) == (300, 300)
+
+    # Rotate 90 degrees via CV API -> keeps 2480x3508 A4 output & prevents double rotation
+    rot_res = client.post(
+        f"/api/cv/jobs/{job_id}/pages/{page_id}/rotate",
+        headers=headers,
+        json={"delta_degrees": 90},
+    )
+    assert rot_res.status_code == 200
+    rot_page = rot_res.json()["state"]["pages"][0]
+    assert rot_page["rotation_deg"] == 90
+    assert rot_page["a4_output"]["width_px"] == 2480
+    assert rot_page["a4_output"]["height_px"] == 3508
+    assert rot_res.json()["job"]["pages"][0]["user_rotation_deg"] == 0
+
+    # Reset rotation back to 0 for remaining checks
+    client.post(f"/api/cv/jobs/{job_id}/pages/{page_id}/rotate", headers=headers, json={"delta_degrees": 270})
 
     # Step 2: Apply manual 4-corner adjustment
     crop_res = client.post(
@@ -283,3 +312,25 @@ def test_stage1_api_workflow_end_to_end(client):
     rst = client.post(f"/api/cv/jobs/{job_id}/pages/{page_id}/reset", headers=headers)
     assert rst.status_code == 200
     assert rst.json()["state"]["pages"][0]["cropped"] is False
+
+
+def test_a4_canvas_fitting_preserves_aspect_without_stretching():
+    # Non-A4 aspect ratios (wide receipt 1200x500, narrow slip 450x1400, square card 800x800)
+    for w, h in ((1200, 500), (450, 1400), (800, 800)):
+        img = np.full((h, w, 3), (20, 90, 180), dtype=np.uint8)
+        cv2.rectangle(img, (20, 20), (w - 20, h - 20), (0, 0, 0), 4)
+        res = fit_image_to_a4_canvas(img)
+        assert res.image.shape == (A4_HEIGHT_PX, A4_WIDTH_PX, 3)
+        assert res.dpi == A4_DPI
+        # Aspect ratio strictly preserved
+        assert abs((res.content_width_px / res.content_height_px) - (w / h)) < 0.01
+        # Centered symmetrically on white background
+        right_pad = A4_WIDTH_PX - (res.x_offset_px + res.content_width_px)
+        bottom_pad = A4_HEIGHT_PX - (res.y_offset_px + res.content_height_px)
+        assert abs(res.x_offset_px - right_pad) <= 1
+        assert abs(res.y_offset_px - bottom_pad) <= 1
+        # Outer white margin must be pure white (255, 255, 255)
+        if res.y_offset_px >= 5:
+            assert tuple(int(v) for v in res.image[2, A4_WIDTH_PX // 2]) == (255, 255, 255)
+        if res.x_offset_px >= 5:
+            assert tuple(int(v) for v in res.image[A4_HEIGHT_PX // 2, 2]) == (255, 255, 255)

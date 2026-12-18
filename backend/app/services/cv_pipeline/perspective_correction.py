@@ -40,12 +40,11 @@ def _estimate_target_size(
     quad: np.ndarray,
     img_shape: Tuple[int, int],
     *,
-    snap_to_a4: bool = True,
+    snap_to_a4: bool = False,
 ) -> Tuple[int, int]:
     """
-    Estimate sharp target output dimensions from the four corners, snapping
-    standard document sheets directly to exact A4 proportions (1 : 1.4142)
-    while preserving natural resolution.
+    Estimate sharp target output dimensions from the four corners while preserving
+    the document's natural proportions (never stretching or squeezing).
     """
     tl, tr, br, bl = quad
     top_w = float(np.linalg.norm(tr - tl))
@@ -56,16 +55,16 @@ def _estimate_target_size(
     out_w = max(top_w, bot_w)
     out_h = max(left_h, right_h)
 
-    mean_w = 0.5 * (top_w + bot_w)
-    mean_h = 0.5 * (left_h + right_h)
-    raw_aspect = max(mean_w, mean_h) / max(1.0, min(mean_w, mean_h))
-
-    if snap_to_a4 and 1.0 <= raw_aspect <= 1.95:
-        long_px = max(240, int(round(max(out_w, out_h))))
-        short_px = max(170, int(round(float(long_px) / A4_ASPECT_RATIO)))
-        if out_h >= out_w:
-            return short_px, long_px
-        return long_px, short_px
+    if snap_to_a4:
+        mean_w = 0.5 * (top_w + bot_w)
+        mean_h = 0.5 * (left_h + right_h)
+        raw_aspect = max(mean_w, mean_h) / max(1.0, min(mean_w, mean_h))
+        if 1.0 <= raw_aspect <= 1.95:
+            long_px = max(240, int(round(max(out_w, out_h))))
+            short_px = max(170, int(round(float(long_px) / A4_ASPECT_RATIO)))
+            if out_h >= out_w:
+                return short_px, long_px
+            return long_px, short_px
 
     return max(64, int(round(out_w))), max(64, int(round(out_h)))
 
@@ -140,7 +139,7 @@ def apply_perspective_correction(
         bgr,
         matrix,
         (dst_w, dst_h),
-        flags=cv2.INTER_CUBIC,
+        flags=cv2.INTER_LANCZOS4,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(255, 255, 255),
     )

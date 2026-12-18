@@ -14,6 +14,7 @@ import {
   fetchCvJobState,
   fetchFinalPreviewPdfBlobUrl,
   fetchProtectedImageBlobUrl,
+  rotateCvPage,
   rotateJobPage,
   updateJobPages,
 } from '../../api';
@@ -190,8 +191,15 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
     if (!activePage) return;
     setBusy(true);
     try {
-      const updated = await rotateJobPage(sessionId, job.id, activePage.id, 90);
-      onJobUpdated(updated);
+      if (activeCvPage && activeCvPage.source_type !== 'digital_pdf') {
+        const res = await rotateCvPage(sessionId, job.id, activePage.id, 90);
+        onJobUpdated(res.job);
+        setCvState(res.state);
+        setCvRevision((r) => r + 1);
+      } else {
+        const updated = await rotateJobPage(sessionId, job.id, activePage.id, 90);
+        onJobUpdated(updated);
+      }
     } finally {
       setBusy(false);
     }

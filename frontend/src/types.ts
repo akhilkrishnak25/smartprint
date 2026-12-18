@@ -244,6 +244,20 @@ export interface CvQualityReport {
   warnings: string[];
 }
 
+export interface CvA4OutputMeta {
+  width_px: number;
+  height_px: number;
+  dpi: number;
+  width_mm: number;
+  height_mm: number;
+  content_width_px: number;
+  content_height_px: number;
+  x_offset_px: number;
+  y_offset_px: number;
+  scale_factor: number;
+  rotation_deg: number;
+}
+
 export interface CvPageState {
   page_id: number;
   page_number: number;
@@ -257,6 +271,8 @@ export interface CvPageState {
   cropped: boolean;
   perspective_applied: boolean;
   skew_angle_deg: number;
+  rotation_deg?: number;
+  a4_output?: CvA4OutputMeta | null;
   enhancement: {
     mode: CvEnhancementMode;
     brightness: number;

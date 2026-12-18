@@ -1,5 +1,16 @@
 """Stage 1 modular OpenCV + PyMuPDF document processing pipeline."""
 
+from app.services.cv_pipeline.a4_fitter import (
+    A4_DPI,
+    A4_HEIGHT_MM,
+    A4_HEIGHT_PX,
+    A4_WIDTH_MM,
+    A4_WIDTH_PX,
+    A4FitResult,
+    fit_image_to_a4_canvas,
+    rotate_bgr_right_angle,
+    save_a4_png,
+)
 from app.services.cv_pipeline.auto_crop import auto_crop_document, crop_with_manual_corners
 from app.services.cv_pipeline.corner_detection import CornerDetectionResult, detect_document_corners
 from app.services.cv_pipeline.document_upload import (
@@ -28,6 +39,12 @@ from app.services.cv_pipeline.print_ready_generator import build_cv_print_ready_
 from app.services.cv_pipeline.quality_detection import QualityReport, assess_document_quality
 
 __all__ = [
+    "A4_DPI",
+    "A4_HEIGHT_MM",
+    "A4_HEIGHT_PX",
+    "A4_WIDTH_MM",
+    "A4_WIDTH_PX",
+    "A4FitResult",
     "CornerDetectionResult",
     "DocumentPageInput",
     "EdgeDetectionMaps",
@@ -43,6 +60,7 @@ __all__ = [
     "detect_document_edges",
     "enhance_document_image",
     "estimate_skew_angle",
+    "fit_image_to_a4_canvas",
     "inspect_pdf_pages",
     "load_bgr_with_exif",
     "order_corners",
@@ -50,5 +68,7 @@ __all__ = [
     "render_corner_overlay",
     "render_edge_overlay",
     "render_pdf_page_image",
+    "rotate_bgr_right_angle",
+    "save_a4_png",
     "validate_uploaded_file",
 ]
