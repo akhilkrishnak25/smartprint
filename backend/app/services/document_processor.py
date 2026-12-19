@@ -412,27 +412,17 @@ def process_document_pages(
             if has_vector_text:
                 is_blank = False
                 blank_conf = 0.0
-                auto_rot = _detect_vector_pdf_rotation(page)
+                # Preserve well-defined vector PDFs untouched by default (never auto-rotate/modify)
+                auto_rot = 0
                 adj_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
                 adj_page = adj_doc[-1]
-                if auto_rot != 0:
-                    adj_page.set_rotation((adj_page.rotation + auto_rot) % 360)
-                    differs = True
-                    any_alignment_changes = True
-                    notes.append(f"Adjusted orientation by {auto_rot}° (vector text preserved)")
 
                 if page_num <= eager_preview_pages:
                     orig_pix, _ = _render_capped_pixmap(page, 96, 950)
                     orig_bgr = _pixmap_to_bgr(orig_pix)
                     _save_preview_png(orig_bgr, orig_preview_file)
-                    if auto_rot != 0:
-                        adj_pix, _ = _render_capped_pixmap(adj_page, 96, 950)
-                        adj_bgr = _pixmap_to_bgr(adj_pix)
-                        _save_preview_png(adj_bgr, adj_preview_file)
-                        margin_warn = _analyze_margins(adj_bgr)
-                    else:
-                        shutil.copy2(orig_preview_file, adj_preview_file)
-                        margin_warn = _analyze_margins(orig_bgr)
+                    shutil.copy2(orig_preview_file, adj_preview_file)
+                    margin_warn = _analyze_margins(orig_bgr)
                 else:
                     margin_warn = _analyze_vector_margins(adj_page)
 

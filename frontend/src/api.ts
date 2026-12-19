@@ -4,6 +4,7 @@ import type {
   DocResCapabilities,
   DocResTask,
   KioskConfig,
+  PaperTargetSize,
   PaymentTransaction,
   PriceQuote,
   PrintJob,
@@ -288,7 +289,14 @@ export async function cropCvPage(
   sessionId: string,
   jobId: string,
   pageId: number,
-  payload: { auto?: boolean; corners_norm?: number[][] },
+  payload: {
+    auto?: boolean;
+    corners_norm?: number[][];
+    perspective_correction?: boolean;
+    paper_size?: PaperTargetSize;
+    custom_width_mm?: number;
+    custom_height_mm?: number;
+  },
 ): Promise<{ job: PrintJob; state: CvJobState }> {
   const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/crop`, {
     method: 'POST',
@@ -299,18 +307,87 @@ export async function cropCvPage(
   return res.json();
 }
 
+export async function processCvPage(
+  sessionId: string,
+  jobId: string,
+  pageId: number,
+  payload: {
+    processing_mode?: 'original' | 'ai';
+    edge_detection?: boolean;
+    auto_crop?: boolean;
+    perspective_correction?: boolean;
+    manual_crop?: boolean;
+    corners_norm?: number[][];
+    rotation_deg?: number;
+    paper_size?: PaperTargetSize;
+    custom_width_mm?: number | null;
+    custom_height_mm?: number | null;
+    enhancement_enabled?: boolean;
+    enhancement?: {
+      enabled?: boolean;
+      mode?: CvEnhancementMode;
+      brightness?: number;
+      contrast?: number;
+      sharpness?: number;
+      denoise?: boolean;
+      grayscale?: boolean;
+      document_clarity?: boolean;
+      clahe?: boolean;
+      sharpen?: boolean;
+      normalize_background?: boolean;
+    };
+    apply_to_print?: boolean;
+  },
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/process`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function applyCvJob(
+  sessionId: string,
+  jobId: string,
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/apply`, {
+    method: 'POST',
+    headers: { 'X-Kiosk-Session': sessionId },
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
+export async function resetCvJob(
+  sessionId: string,
+  jobId: string,
+): Promise<{ job: PrintJob; state: CvJobState }> {
+  const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/reset`, {
+    method: 'POST',
+    headers: { 'X-Kiosk-Session': sessionId },
+  });
+  if (!res.ok) await parseError(res);
+  return res.json();
+}
+
 export async function enhanceCvPage(
   sessionId: string,
   jobId: string,
   pageId: number,
   payload: {
+    enabled?: boolean;
     mode: CvEnhancementMode;
     brightness: number;
     contrast: number;
+    sharpness?: number;
     denoise: boolean;
-    clahe: boolean;
-    sharpen: boolean;
-    normalize_background: boolean;
+    grayscale?: boolean;
+    document_clarity?: boolean;
+    clahe?: boolean;
+    sharpen?: boolean;
+    normalize_background?: boolean;
   },
 ): Promise<{ job: PrintJob; state: CvJobState }> {
   const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/enhance`, {
@@ -354,7 +431,7 @@ export async function fetchCvPageImageBlobUrl(
   sessionId: string,
   jobId: string,
   pageId: number,
-  kind: 'raw' | 'corners' | 'edges' | 'cropped' | 'enhanced' | 'opencv' | 'docres' | 'a4' | 'original',
+  kind: 'raw' | 'corners' | 'edges' | 'cropped' | 'enhanced' | 'opencv' | 'docres' | 'a4' | 'fitted' | 'original',
   options?: { display?: boolean; download?: boolean },
 ): Promise<string> {
   const display = options?.display ?? true;

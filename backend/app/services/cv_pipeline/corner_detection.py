@@ -256,74 +256,182 @@ def _score_candidate(
     # Discourage picking tiny sub-boxes inside a full sheet or border-hugging full-canvas noise
     if area_ratio > 0.955 and contrast_score < 0.25:
         return None
+
+    # Guard against low-light noise or cluttered natural textures producing fake rectangles
+    mean_luma = float(np.mean(maps.gray))
+    std_luma = float(np.std(maps.gray))
+    if mean_luma < 52.0 and std_luma < 18.0 and contrast_score < 0.25:
+        return None
+
     area_score = min(1.0, area_ratio / 0.35) if area_ratio < 0.35 else 1.0
     parallel_score = 0.5 * (parallel_w + parallel_h)
 
     score = (
         0.35 * edge_support
-        + 0.23 * contrast_score
+        + 0.24 * contrast_score
         + 0.17 * angle_score
-        + 0.11 * area_score
+        + 0.10 * area_score
         + 0.08 * parallel_score
         + 0.06 * content_score
     )
     if source_name == "border_fg_mask":
         score += 0.03 * contrast_score
 
-    # Require minimum real edge or foreground contrast evidence
-    if edge_support < 0.30 and contrast_score < 0.35:
+    # Require minimum real edge AND foreground contrast evidence (prevents random boxes in natural photos)
+    if edge_support < 0.32 and contrast_score < 0.38:
+        return None
+    if edge_support < 0.22 or (contrast_score < 0.14 and edge_support < 0.65):
         return None
 
     return float(min(0.99, score)), ordered, area_ratio, source_name
 
 
-def _hough_quad_candidate(maps: EdgeDetectionMaps) -> Optional[np.ndarray]:
-    """Optional Hough line intersection candidate when a page corner is shadowed or broken."""
+def _reduce_polygon_to_quad(pts: np.ndarray) -> Optional[np.ndarray]:
+    """Iteratively prune minimum-area-loss vertices from 5..8 vertex hulls (handles slightly folded/rounded corners)."""
+    work = pts.reshape(-1, 2).astype(np.float32)
+    if len(work) == 4:
+        return work
+    if len(work) < 4 or len(work) > 8:
+        return None
+    while len(work) > 4:
+        best_idx = -1
+        min_loss = float("inf")
+        n = len(work)
+        for i in range(n):
+            p_prev = work[(i - 1) % n]
+            p_curr = work[i]
+            p_next = work[(i + 1) % n]
+            tri_area = 0.5 * abs(
+                float((p_prev[0] - p_next[0]) * (p_curr[1] - p_prev[1]) - (p_prev[0] - p_curr[0]) * (p_next[1] - p_prev[1]))
+            )
+            if tri_area < min_loss:
+                min_loss = tri_area
+                best_idx = i
+        if best_idx < 0:
+            return None
+        work = np.delete(work, best_idx, axis=0)
+    return work
+
+
+def _hough_quad_candidates(maps: EdgeDetectionMaps) -> List[np.ndarray]:
+    """
+    Arbitrary-angle Hough line clustering & intersection fallback for tilted/rotated
+    or partially shadowed document boundaries.
+    """
     h, w = maps.work_shape
-    min_len = max(40, int(min(h, w) * 0.22))
+    min_dim = min(h, w)
+    min_len = max(36, int(min_dim * 0.18))
     lines = cv2.HoughLinesP(
-        maps.canny_edges, 1, np.pi / 180.0, threshold=70, minLineLength=min_len, maxLineGap=25
+        maps.canny_edges, 1, np.pi / 180.0, threshold=max(50, int(min_dim * 0.10)), minLineLength=min_len, maxLineGap=25
     )
     if lines is None or len(lines) < 4:
-        return None
+        return []
 
-    horiz = []
-    vert = []
+    records = []
     for seg in np.asarray(lines).reshape(-1, 4):
         x1, y1, x2, y2 = [float(v) for v in seg]
-        ang = abs(math.degrees(math.atan2(y2 - y1, x2 - x1)))
-        if ang < 25.0 or ang > 155.0:
-            horiz.append((x1, y1, x2, y2, 0.5 * (y1 + y2)))
-        elif 65.0 < ang < 115.0:
-            vert.append((x1, y1, x2, y2, 0.5 * (x1 + x2)))
+        dx, dy = x2 - x1, y2 - y1
+        length = math.hypot(dx, dy)
+        if length < min_len:
+            continue
+        ang = math.degrees(math.atan2(dy, dx)) % 180.0
+        ux, uy = dx / length, dy / length
+        nx, ny = -uy, ux
+        proj = 0.5 * ((x1 + x2) * nx + (y1 + y2) * ny)
+        records.append((np.array([x1, y1], dtype=np.float32), np.array([x2, y2], dtype=np.float32), ang, length, proj, np.array([nx, ny], dtype=np.float32)))
 
-    if len(horiz) < 2 or len(vert) < 2:
-        return None
+    if len(records) < 4:
+        return []
 
-    top_line = min(horiz, key=lambda t: t[4])[:4]
-    bot_line = max(horiz, key=lambda t: t[4])[:4]
-    left_line = min(vert, key=lambda t: t[4])[:4]
-    right_line = max(vert, key=lambda t: t[4])[:4]
+    def _ang_diff(a: float, b: float) -> float:
+        d = abs(a - b) % 180.0
+        return min(d, 180.0 - d)
+
+    # Cluster nearly collinear segments
+    records.sort(key=lambda r: r[3], reverse=True)
+    clusters = []
+    sep_thresh = max(14.0, min_dim * 0.035)
+    for rec in records:
+        placed = False
+        for cl in clusters:
+            ref = cl[0]
+            if _ang_diff(rec[2], ref[2]) <= 8.0 and abs(rec[4] - ref[4]) <= sep_thresh:
+                cl.append(rec)
+                placed = True
+                break
+        if not placed:
+            clusters.append([rec])
+
+    merged = []
+    for cl in clusters:
+        tot_len = sum(r[3] for r in cl)
+        ref_dir = cl[0][1] - cl[0][0]
+        ref_dir = ref_dir / (np.linalg.norm(ref_dir) + 1e-8)
+        avg_dir = np.zeros(2, dtype=np.float32)
+        pts, wts = [], []
+        for p1, p2, _, ln, _, _ in cl:
+            pts.extend([p1, p2])
+            wts.extend([ln, ln])
+            d = (p2 - p1) / (np.linalg.norm(p2 - p1) + 1e-8)
+            if float(np.dot(d, ref_dir)) < 0:
+                d = -d
+            avg_dir += d * ln
+        avg_dir = avg_dir / (np.linalg.norm(avg_dir) + 1e-8)
+        mean_pt = np.average(np.array(pts, dtype=np.float32), axis=0, weights=np.array(wts, dtype=np.float32))
+        ang = math.degrees(math.atan2(float(avg_dir[1]), float(avg_dir[0]))) % 180.0
+        merged.append((mean_pt - avg_dir * 60.0, mean_pt + avg_dir * 60.0, ang, tot_len))
+
+    merged.sort(key=lambda m: m[3], reverse=True)
+    merged = merged[:8]
+    if len(merged) < 4:
+        return []
+
+    def _to_abc(p1: np.ndarray, p2: np.ndarray) -> Tuple[float, float, float]:
+        a = -float(p2[1] - p1[1])
+        b = float(p2[0] - p1[0])
+        n = math.hypot(a, b) + 1e-8
+        a /= n
+        b /= n
+        c = -(a * float(p1[0]) + b * float(p1[1]))
+        return a, b, c
 
     def _intersect(la, lb) -> Optional[Tuple[float, float]]:
-        x1, y1, x2, y2 = la
-        x3, y3, x4, y4 = lb
-        denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
-        if abs(denom) < 1e-5:
+        a1, b1, c1 = _to_abc(la[0], la[1])
+        a2, b2, c2 = _to_abc(lb[0], lb[1])
+        det = a1 * b2 - a2 * b1
+        if abs(det) < 1e-4:
             return None
-        px = ((x1 * y2 - y1 * x2) * (x3 - x4) - (x1 - x2) * (x3 * y4 - y3 * x4)) / denom
-        py = ((x1 * y2 - y1 * x2) * (y3 - y4) - (y1 - y2) * (x3 * y4 - y3 * x4)) / denom
+        px = (b1 * c2 - b2 * c1) / det
+        py = (c1 * a2 - c2 * a1) / det
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return None
         return (px, py)
 
-    corners = [
-        _intersect(top_line, left_line),
-        _intersect(top_line, right_line),
-        _intersect(bot_line, right_line),
-        _intersect(bot_line, left_line),
-    ]
-    if any(c is None for c in corners):
-        return None
-    return np.array(corners, dtype=np.float32)
+    # Group lines into two roughly orthogonal families
+    fam_a = [merged[0]]
+    fam_b = []
+    for ln in merged[1:]:
+        diff_a = _ang_diff(ln[2], fam_a[0][2])
+        if diff_a <= 24.0:
+            fam_a.append(ln)
+        elif 55.0 <= diff_a <= 125.0:
+            fam_b.append(ln)
+
+    if len(fam_a) < 2 or len(fam_b) < 2:
+        return []
+
+    quads: List[np.ndarray] = []
+    for i in range(min(3, len(fam_a))):
+        for j in range(i + 1, min(4, len(fam_a))):
+            for k in range(min(3, len(fam_b))):
+                for m in range(k + 1, min(4, len(fam_b))):
+                    c1 = _intersect(fam_a[i], fam_b[k])
+                    c2 = _intersect(fam_a[i], fam_b[m])
+                    c3 = _intersect(fam_a[j], fam_b[m])
+                    c4 = _intersect(fam_a[j], fam_b[k])
+                    if c1 and c2 and c3 and c4:
+                        quads.append(np.array([c1, c2, c3, c4], dtype=np.float32))
+    return quads[:12]
 
 
 def detect_document_corners(
@@ -371,6 +479,7 @@ def detect_document_corners(
             if peri < 60:
                 continue
 
+            found_exact = False
             for eps_mult in (0.015, 0.02, 0.03, 0.045):
                 approx = cv2.approxPolyDP(hull, eps_mult * peri, True)
                 evaluated += 1
@@ -378,7 +487,16 @@ def detect_document_corners(
                     scored = _score_candidate(approx.reshape(4, 2), maps, src_name, dilated_edges)
                     if scored and (best is None or scored[0] > best[0]):
                         best = scored
+                    found_exact = True
                     break
+                elif 5 <= len(approx) <= 8 and not found_exact:
+                    reduced = _reduce_polygon_to_quad(approx)
+                    if reduced is not None:
+                        scored = _score_candidate(reduced, maps, f"{src_name}_reduced", dilated_edges)
+                        if scored:
+                            adj = (scored[0] * 0.96, scored[1], scored[2], scored[3])
+                            if best is None or adj[0] > best[0]:
+                                best = adj
 
             # MinAreaRect fallback for slightly rounded paper corners on high-contrast masks
             if src_name == "border_fg_mask":
@@ -392,8 +510,7 @@ def detect_document_corners(
                     if best is None or adjusted[0] > best[0]:
                         best = adjusted
 
-    hough_quad = _hough_quad_candidate(maps)
-    if hough_quad is not None:
+    for hough_quad in _hough_quad_candidates(maps):
         evaluated += 1
         scored = _score_candidate(hough_quad, maps, "hough_lines", dilated_edges)
         if scored and (best is None or scored[0] > best[0]):
@@ -418,7 +535,7 @@ def detect_document_corners(
             notes=["Clean border detected; full page preserved without destructive cropping."],
         )
 
-    if best is None or best[0] < 0.50:
+    if best is None or best[0] < 0.54:
         conf = round(best[0], 3) if best else 0.0
         return CornerDetectionResult(
             detected=False,
@@ -436,7 +553,7 @@ def detect_document_corners(
             method="low_confidence_fallback",
             needs_manual_adjustment=True,
             area_ratio=round(best[2], 3) if best else 1.0,
-            reason="Document boundaries were unclear or low confidence; adjust corners manually if needed.",
+            reason="Document boundaries could not be detected with high confidence. Original image is shown — please adjust the 4 corners manually.",
             candidates_evaluated=evaluated,
             notes=["Automatic crop withheld to prevent cutting content."],
         )

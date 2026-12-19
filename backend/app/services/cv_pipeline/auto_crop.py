@@ -7,7 +7,11 @@ import cv2
 import numpy as np
 
 from app.services.cv_pipeline.corner_detection import CornerDetectionResult, detect_document_corners
-from app.services.cv_pipeline.perspective_correction import apply_perspective_correction, order_corners
+from app.services.cv_pipeline.perspective_correction import (
+    apply_bounding_box_crop,
+    apply_perspective_correction,
+    order_corners,
+)
 
 
 @dataclass
@@ -28,10 +32,11 @@ def auto_crop_document(
     corner_result: Optional[CornerDetectionResult] = None,
     *,
     confidence_threshold: float = 0.55,
+    perspective_correction: bool = True,
 ) -> CropResult:
     """
-    Automatically crop and perspective-correct a document ONLY when four-corner
-    confidence meets `confidence_threshold`. Preserves full original image otherwise.
+    Automatically crop (and optionally perspective-correct) a document ONLY when
+    four-corner confidence meets `confidence_threshold`. Preserves full original image otherwise.
     """
     res = corner_result or detect_document_corners(bgr)
     if not res.detected or res.confidence < confidence_threshold:
@@ -47,14 +52,42 @@ def auto_crop_document(
             reason=res.reason or "Detection confidence below safe threshold; adjust corners manually.",
         )
 
-    warped, skew = apply_perspective_correction(bgr, res.corners_px)
     h, w = bgr.shape[:2]
     is_full_canvas = res.method == "clean_canvas_full_frame" or res.area_ratio >= 0.96
+    if is_full_canvas:
+        return CropResult(
+            image=bgr.copy(),
+            cropped=False,
+            perspective_applied=False,
+            skew_angle_deg=0.0,
+            corners_norm=res.corners_norm,
+            corners_px=res.corners_px,
+            confidence=res.confidence,
+            needs_manual_adjustment=res.needs_manual_adjustment,
+            reason=res.reason,
+        )
+
+    if perspective_correction:
+        warped, skew = apply_perspective_correction(bgr, res.corners_px)
+        return CropResult(
+            image=warped,
+            cropped=True,
+            perspective_applied=(warped.shape[:2] != (h, w)),
+            skew_angle_deg=skew,
+            corners_norm=res.corners_norm,
+            corners_px=res.corners_px,
+            confidence=res.confidence,
+            needs_manual_adjustment=res.needs_manual_adjustment,
+            reason=res.reason,
+        )
+
+    # Axis-aligned crop only (no perspective warp)
+    cropped_img = apply_bounding_box_crop(bgr, res.corners_px)
     return CropResult(
-        image=warped,
-        cropped=not is_full_canvas,
-        perspective_applied=(warped.shape[:2] != (h, w)) and not is_full_canvas,
-        skew_angle_deg=skew,
+        image=cropped_img,
+        cropped=(cropped_img.shape[:2] != (h, w)),
+        perspective_applied=False,
+        skew_angle_deg=0.0,
         corners_norm=res.corners_norm,
         corners_px=res.corners_px,
         confidence=res.confidence,
@@ -66,10 +99,12 @@ def auto_crop_document(
 def crop_with_manual_corners(
     bgr: np.ndarray,
     corners_norm: List[List[float]],
+    *,
+    perspective_correction: bool = True,
 ) -> CropResult:
     """
-    Apply perspective crop using user-supplied normalized [0..1] corner coordinates.
-    Validates convexity and non-zero crop area.
+    Apply crop (and optional perspective warp) using user-supplied normalized [0..1]
+    corner coordinates. Validates convexity and non-zero crop area.
     """
     if len(corners_norm) != 4:
         raise ValueError("Exactly 4 corner points [x, y] are required.")
@@ -90,7 +125,14 @@ def crop_with_manual_corners(
     if area_ratio < 0.02 or not cv2.isContourConvex(np.round(ordered_px).astype(np.int32)):
         raise ValueError("Selected 4 corners must form a valid convex region covering at least 2% of the image.")
 
-    warped, skew = apply_perspective_correction(bgr, ordered_px, apply_small_deskew=False)
+    if perspective_correction:
+        warped, skew = apply_perspective_correction(bgr, ordered_px, apply_small_deskew=False)
+        persp_applied = True
+    else:
+        warped = apply_bounding_box_crop(bgr, ordered_px)
+        skew = 0.0
+        persp_applied = False
+
     norm_ordered = [
         [round(float(p[0] / float(max(1, w - 1))), 5), round(float(p[1] / float(max(1, h - 1))), 5)]
         for p in ordered_px
@@ -99,7 +141,7 @@ def crop_with_manual_corners(
     return CropResult(
         image=warped,
         cropped=area_ratio < 0.98,
-        perspective_applied=True,
+        perspective_applied=persp_applied,
         skew_angle_deg=skew,
         corners_norm=norm_ordered,
         corners_px=px_ordered,

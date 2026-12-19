@@ -10,19 +10,20 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  ScanLine,
   Sliders,
   Sparkles,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import {
-  cropCvPage,
-  enhanceCvPage,
+  applyCvJob,
   fetchCvFinalPrintPdfBlobUrl,
   fetchCvPageImageBlobUrl,
   fetchDocResStatus,
+  processCvPage,
+  resetCvJob,
   resetCvPage,
-  rotateCvPage,
   runDocResStage2,
   selectCvPreferredOutput,
 } from '../../api';
@@ -32,6 +33,7 @@ import type {
   CvPageState,
   DocResCapabilities,
   DocResTask,
+  PaperTargetSize,
   PrintJob,
   PrintJobPage,
 } from '../../types';
@@ -49,9 +51,17 @@ interface CvDocumentStudioProps {
   onContinueToPrint: () => void;
 }
 
-type StudioTab = 'processing' | 'enhancement' | 'docres' | 'final_preview';
-
 const CORNER_LABELS = ['TL', 'TR', 'BR', 'BL'];
+
+const PAPER_SIZE_OPTIONS: Array<{ id: PaperTargetSize; label: string }> = [
+  { id: 'original', label: 'Original Ratio' },
+  { id: 'A4', label: 'A4 (210×297 mm)' },
+  { id: 'A3', label: 'A3 (297×420 mm)' },
+  { id: 'A5', label: 'A5 (148×210 mm)' },
+  { id: 'Letter', label: 'Letter (8.5×11 in)' },
+  { id: 'Legal', label: 'Legal (8.5×14 in)' },
+  { id: 'custom', label: 'Custom (mm)' },
+];
 
 const DOCRES_TASKS: Array<{ id: DocResTask; label: string; desc: string }> = [
   { id: 'deshadowing', label: 'Shadow Removal', desc: 'Lift uneven page shadows' },
@@ -62,10 +72,10 @@ const DOCRES_TASKS: Array<{ id: DocResTask; label: string; desc: string }> = [
   { id: 'end2end', label: 'End-to-End', desc: 'Multi-step restoration' },
 ];
 
-const ENHANCEMENT_MODES: Array<{ id: CvEnhancementMode; label: string; desc: string }> = [
-  { id: 'original', label: 'Original Colour', desc: 'Keep natural camera tones' },
-  { id: 'color_enhanced', label: 'Colour Enhanced', desc: 'White balance, shadow & contrast boost' },
-  { id: 'black_white', label: 'Black & White', desc: 'Crisp monochrome scanned text' },
+const ENHANCEMENT_PRESETS: Array<{ id: CvEnhancementMode; label: string; desc: string }> = [
+  { id: 'original', label: 'Custom / Neutral', desc: 'Use only individual sliders & toggles below' },
+  { id: 'color_enhanced', label: 'Color Enhanced', desc: 'White balance, shadow lift & clarity' },
+  { id: 'black_white', label: 'High-Contrast B&W', desc: 'Crisp monochrome scanned text' },
 ];
 
 export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
@@ -79,9 +89,24 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
   onUpdated,
   onContinueToPrint,
 }) => {
-  const [tab, setTab] = useState<StudioTab>('processing');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
+
+  // User-selected mode: 'original' (Option 1 default) or 'ai' (Option 2)
+  const [modeChoice, setModeChoice] = useState<'original' | 'ai'>('original');
+
+  // Independent Option 2 toggles
+  const [edgeDetectionOn, setEdgeDetectionOn] = useState(false);
+  const [autoCropOn, setAutoCropOn] = useState(false);
+  const [perspectiveOn, setPerspectiveOn] = useState(false);
+  const [manualCropOn, setManualCropOn] = useState(false);
+  const [enhancementOn, setEnhancementOn] = useState(false);
+
+  // Target paper size
+  const [paperSize, setPaperSize] = useState<PaperTargetSize>('original');
+  const [customWidthMm, setCustomWidthMm] = useState<number>(210);
+  const [customHeightMm, setCustomHeightMm] = useState<number>(297);
 
   // Interactive 4-corner normalized state [[x,y] * 4]
   const [draftCorners, setDraftCorners] = useState<number[][]>([
@@ -94,56 +119,79 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
   const [showEdgesOverlay, setShowEdgesOverlay] = useState(false);
   const cornerStageRef = useRef<HTMLDivElement | null>(null);
 
-  // Enhancement controls state
-  const [mode, setMode] = useState<CvEnhancementMode>('color_enhanced');
+  // Separate Enhancement controls (all neutral by default)
+  const [enhMode, setEnhMode] = useState<CvEnhancementMode>('original');
   const [brightness, setBrightness] = useState(0);
   const [contrast, setContrast] = useState(1.0);
+  const [sharpness, setSharpness] = useState(0.0);
   const [denoise, setDenoise] = useState(false);
-  const [clahe, setClahe] = useState(true);
-  const [sharpen, setSharpen] = useState(true);
-  const [normalizeBg, setNormalizeBg] = useState(true);
+  const [grayscale, setGrayscale] = useState(false);
+  const [documentClarity, setDocumentClarity] = useState(false);
   const [compareSlider, setCompareSlider] = useState(55);
 
-  // Stage 2 DocRes state
+  // Stage 2 DocRes (optional collapsible)
+  const [showAdvancedDocRes, setShowAdvancedDocRes] = useState(false);
   const [docresCaps, setDocresCaps] = useState<DocResCapabilities | null>(null);
   const [docresTask, setDocresTask] = useState<DocResTask>('appearance');
 
-  // Preview blob URLs for Studio panels
+  // Final Print PDF preview toggle
+  const [showFinalPdf, setShowFinalPdf] = useState(false);
+  const [finalPdfUrl, setFinalPdfUrl] = useState<string | null>(null);
+  const [previewZoom, setPreviewZoom] = useState(1.0);
+
+  // Preview blob URLs
   const [rawUrl, setRawUrl] = useState<string | null>(null);
   const [edgesUrl, setEdgesUrl] = useState<string | null>(null);
-  const [croppedUrl, setCroppedUrl] = useState<string | null>(null);
-  const [enhancedUrl, setEnhancedUrl] = useState<string | null>(null);
-  const [a4Url, setA4Url] = useState<string | null>(null);
+  const [processedUrl, setProcessedUrl] = useState<string | null>(null);
   const [opencvUrl, setOpencvUrl] = useState<string | null>(null);
   const [docresUrl, setDocresUrl] = useState<string | null>(null);
-  const [finalPdfUrl, setFinalPdfUrl] = useState<string | null>(null);
-  const [finalZoom, setFinalZoom] = useState(1.0);
 
   useEffect(() => {
     fetchDocResStatus().then(setDocresCaps).catch(() => null);
   }, []);
 
-  // Sync draft corners and enhancement controls whenever active page CV state updates
+  // Sync local studio controls from backend CV state
   useEffect(() => {
     if (!activeCvPage) return;
+    const pm = activeCvPage.processing_mode || (activeCvPage.differs_from_original ? 'ai' : 'original');
+    setModeChoice(pm);
+
+    if (activeCvPage.options) {
+      setEdgeDetectionOn(Boolean(activeCvPage.options.edge_detection));
+      setAutoCropOn(Boolean(activeCvPage.options.auto_crop));
+      setPerspectiveOn(Boolean(activeCvPage.options.perspective_correction));
+      setManualCropOn(Boolean(activeCvPage.options.manual_crop));
+      setEnhancementOn(Boolean(activeCvPage.options.enhancement_enabled));
+    } else {
+      setEdgeDetectionOn(false);
+      setAutoCropOn(false);
+      setPerspectiveOn(false);
+      setManualCropOn(false);
+      setEnhancementOn(false);
+    }
+
+    setPaperSize(activeCvPage.paper_size || 'original');
+    if (activeCvPage.custom_width_mm) setCustomWidthMm(activeCvPage.custom_width_mm);
+    if (activeCvPage.custom_height_mm) setCustomHeightMm(activeCvPage.custom_height_mm);
+
     if (activeCvPage.corners_norm?.length === 4) {
       setDraftCorners(activeCvPage.corners_norm.map((pt) => [pt[0], pt[1]]));
     }
     if (activeCvPage.enhancement) {
-      setMode(activeCvPage.enhancement.mode);
-      setBrightness(activeCvPage.enhancement.brightness);
-      setContrast(activeCvPage.enhancement.contrast);
-      setDenoise(activeCvPage.enhancement.denoise);
-      setClahe(activeCvPage.enhancement.clahe);
-      setSharpen(activeCvPage.enhancement.sharpen);
-      setNormalizeBg(activeCvPage.enhancement.normalize_background);
+      setEnhMode(activeCvPage.enhancement.mode || 'original');
+      setBrightness(activeCvPage.enhancement.brightness ?? 0);
+      setContrast(activeCvPage.enhancement.contrast ?? 1.0);
+      setSharpness(activeCvPage.enhancement.sharpness ?? 0.0);
+      setDenoise(Boolean(activeCvPage.enhancement.denoise));
+      setGrayscale(Boolean(activeCvPage.enhancement.grayscale));
+      setDocumentClarity(Boolean(activeCvPage.enhancement.document_clarity));
     }
   }, [activeCvPage]);
 
   const cvReady = Boolean(cvState);
   const activePageId = activePage?.id;
 
-  // Load core Stage 1 images ONLY when page changes or CV processing modifies them (never re-fetch on tab clicks)
+  // Load original & processed preview images when page or revision changes
   useEffect(() => {
     if (!activePageId || !cvReady) return;
     let cancelled = false;
@@ -151,40 +199,31 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
 
     async function loadAssets() {
       try {
-        const isCropped = Boolean(activeCvPage?.cropped || activeCvPage?.perspective_applied);
-        const isEnhModified =
-          (activeCvPage?.enhancement?.mode || 'original') !== 'original' ||
-          Boolean(activeCvPage?.enhancement?.brightness) ||
-          Math.abs((activeCvPage?.enhancement?.contrast ?? 1.0) - 1.0) >= 1e-3 ||
-          Boolean(activeCvPage?.enhancement?.denoise);
+        const useProcessed = Boolean(activeCvPage?.differs_from_original);
+        const targetKind =
+          activeCvPage?.selected_output === 'docres'
+            ? 'docres'
+            : activeCvPage?.paper_size && activeCvPage.paper_size !== 'original'
+              ? 'fitted'
+              : 'enhanced';
 
-        const [rUrl, cUrl, enhUrl, fittedA4Url] = await Promise.all([
+        const [rUrl, pUrl] = await Promise.all([
           fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'raw'),
-          isCropped ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'cropped') : Promise.resolve(null),
-          isEnhModified || activeCvPage?.selected_output === 'docres'
-            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'enhanced')
-            : Promise.resolve(null),
-          activeCvPage?.source_type !== 'digital_pdf'
-            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'a4').catch(() => null)
+          useProcessed
+            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, targetKind)
             : Promise.resolve(null),
         ]);
         if (cancelled) {
-          [rUrl, cUrl, enhUrl, fittedA4Url].forEach((u) => {
-            if (u) URL.revokeObjectURL(u);
-          });
+          if (rUrl) URL.revokeObjectURL(rUrl);
+          if (pUrl) URL.revokeObjectURL(pUrl);
           return;
         }
-        [rUrl, cUrl, enhUrl, fittedA4Url].forEach((u) => {
-          if (u) urls.push(u);
-        });
-        const resolvedCrop = cUrl || rUrl;
-        const resolvedEnh = enhUrl || resolvedCrop;
+        if (rUrl) urls.push(rUrl);
+        if (pUrl) urls.push(pUrl);
         setRawUrl(rUrl);
-        setCroppedUrl(resolvedCrop);
-        setEnhancedUrl(resolvedEnh);
-        setA4Url(fittedA4Url || resolvedEnh);
+        setProcessedUrl(pUrl || rUrl);
       } catch {
-        // Ignore transient asset fetch errors
+        // ignore transient asset load error
       }
     }
 
@@ -196,7 +235,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, job.id, activePageId, cvReady, cvRevision]);
 
-  // Lazy load Canny edge visualization ONLY when toggled on
+  // Lazy load Canny edges overlay when toggled on
   useEffect(() => {
     if (!showEdgesOverlay || !activePageId || !cvReady) return;
     let cancelled = false;
@@ -217,9 +256,9 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
     };
   }, [showEdgesOverlay, sessionId, job.id, activePageId, cvReady, cvRevision]);
 
-  // Lazy load Stage 2 comparison previews ONLY when DocRes tab is active
+  // Lazy load DocRes comparison previews only when expanded
   useEffect(() => {
-    if (tab !== 'docres' || !activePageId || !cvReady) return;
+    if (!showAdvancedDocRes || !activePageId || !cvReady) return;
     let cancelled = false;
     const urls: string[] = [];
     Promise.all([
@@ -233,9 +272,11 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
         if (drUrl) URL.revokeObjectURL(drUrl);
         return;
       }
-      if (cvUrl) urls.push(cvUrl);
+      if (cvUrl) {
+        urls.push(cvUrl);
+        setOpencvUrl(cvUrl);
+      }
       if (drUrl) urls.push(drUrl);
-      if (cvUrl) setOpencvUrl(cvUrl);
       setDocresUrl(drUrl);
     });
     return () => {
@@ -243,11 +284,11 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
       urls.forEach((u) => URL.revokeObjectURL(u));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, sessionId, job.id, activePageId, cvReady, cvRevision, Boolean(activeCvPage?.docres)]);
+  }, [showAdvancedDocRes, sessionId, job.id, activePageId, cvReady, cvRevision, Boolean(activeCvPage?.docres)]);
 
-  // Load embedded final print PDF when user opens Final Preview tab
+  // Load Final Print PDF preview when requested
   useEffect(() => {
-    if (tab !== 'final_preview') return;
+    if (!showFinalPdf) return;
     let cancelled = false;
     let created: string | null = null;
     fetchCvFinalPrintPdfBlobUrl(sessionId, job.id, false)
@@ -260,109 +301,264 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
         setFinalPdfUrl(u);
       })
       .catch(() => null);
-
     return () => {
       cancelled = true;
       if (created) URL.revokeObjectURL(created);
     };
-  }, [tab, sessionId, job.id, cvRevision, job.selected_pages_count]);
+  }, [showFinalPdf, sessionId, job.id, cvRevision, job.selected_pages_count, job.use_adjusted_version]);
 
-  // Pointer dragging for 4-corner adjustment on Page 2
-  const updateCornerFromPointer = (clientX: number, clientY: number) => {
-    if (draggingIdx === null || !cornerStageRef.current) return;
-    const rect = cornerStageRef.current.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-    setDraftCorners((prev) => prev.map((pt, idx) => (idx === draggingIdx ? [nx, ny] : pt)));
+  const runProcessUpdate = async (
+    payload: Parameters<typeof processCvPage>[3],
+    note?: string,
+  ) => {
+    if (!activePage) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusNote(null);
+    try {
+      const res = await processCvPage(sessionId, job.id, activePage.id, payload);
+      onUpdated(res.job, res.state);
+      if (note) setStatusNote(note);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Processing failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectOriginalMode = async () => {
+    if (!activePage) return;
+    setModeChoice('original');
+    setShowEdgesOverlay(false);
+    await runProcessUpdate(
+      { processing_mode: 'original', apply_to_print: false },
+      'Option 1 active: Original document preserved without AI changes.',
+    );
+  };
+
+  const handleSelectAiMode = async () => {
+    setModeChoice('ai');
+    if (!activePage) return;
+    // Entering Option 2 does NOT activate any AI filter automatically!
+    await runProcessUpdate(
+      {
+        processing_mode: 'ai',
+        edge_detection: edgeDetectionOn,
+        auto_crop: autoCropOn,
+        perspective_correction: perspectiveOn,
+        manual_crop: manualCropOn,
+        enhancement_enabled: enhancementOn,
+        apply_to_print: false,
+      },
+      'Option 2 open: Enable only the specific AI tools you want below.',
+    );
+  };
+
+  const handleToggleEdgeDetection = async (next: boolean) => {
+    setEdgeDetectionOn(next);
+    await runProcessUpdate({
+      processing_mode: 'ai',
+      edge_detection: next,
+      auto_crop: autoCropOn,
+      perspective_correction: perspectiveOn,
+      manual_crop: manualCropOn,
+      enhancement_enabled: enhancementOn,
+    });
+  };
+
+  const handleToggleAutoCrop = async (next: boolean) => {
+    setAutoCropOn(next);
+    if (next) setManualCropOn(false);
+    await runProcessUpdate({
+      processing_mode: 'ai',
+      edge_detection: next ? true : edgeDetectionOn,
+      auto_crop: next,
+      perspective_correction: perspectiveOn,
+      manual_crop: next ? false : manualCropOn,
+      enhancement_enabled: enhancementOn,
+    });
+  };
+
+  const handleTogglePerspective = async (next: boolean) => {
+    setPerspectiveOn(next);
+    await runProcessUpdate({
+      processing_mode: 'ai',
+      edge_detection: edgeDetectionOn,
+      auto_crop: autoCropOn,
+      perspective_correction: next,
+      manual_crop: manualCropOn,
+      corners_norm: manualCropOn ? draftCorners : undefined,
+      enhancement_enabled: enhancementOn,
+    });
+  };
+
+  const handleToggleManualCrop = async (next: boolean) => {
+    setManualCropOn(next);
+    if (next) setAutoCropOn(false);
+    if (!next) {
+      await runProcessUpdate({
+        processing_mode: 'ai',
+        manual_crop: false,
+        auto_crop: autoCropOn,
+        perspective_correction: perspectiveOn,
+        enhancement_enabled: enhancementOn,
+      });
+    }
   };
 
   const applyManualCrop = async () => {
-    if (!activePage) return;
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      const res = await cropCvPage(sessionId, job.id, activePage.id, {
-        auto: false,
+    setManualCropOn(true);
+    setAutoCropOn(false);
+    await runProcessUpdate(
+      {
+        processing_mode: 'ai',
+        manual_crop: true,
+        auto_crop: false,
+        perspective_correction: perspectiveOn,
         corners_norm: draftCorners,
-      });
-      onUpdated(res.job, res.state);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Manual crop failed. Check that corners form a convex box.');
-    } finally {
-      setBusy(false);
-    }
+        paper_size: paperSize,
+        custom_width_mm: paperSize === 'custom' ? customWidthMm : undefined,
+        custom_height_mm: paperSize === 'custom' ? customHeightMm : undefined,
+        enhancement_enabled: enhancementOn,
+      },
+      'Manual 4-corner crop applied.',
+    );
   };
 
-  const autoRedetectCrop = async () => {
+  const resetCropOnly = async () => {
+    setEdgeDetectionOn(false);
+    setAutoCropOn(false);
+    setPerspectiveOn(false);
+    setManualCropOn(false);
+    setDraftCorners([
+      [0.05, 0.05],
+      [0.95, 0.05],
+      [0.95, 0.95],
+      [0.05, 0.95],
+    ]);
+    await runProcessUpdate(
+      {
+        processing_mode: 'ai',
+        edge_detection: false,
+        auto_crop: false,
+        perspective_correction: false,
+        manual_crop: false,
+        paper_size: 'original',
+        rotation_deg: 0,
+        enhancement_enabled: enhancementOn,
+      },
+      'Crop reset to full original frame.',
+    );
+  };
+
+  const handleRotate = async (delta: number) => {
     if (!activePage) return;
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      const res = await cropCvPage(sessionId, job.id, activePage.id, { auto: true });
-      onUpdated(res.job, res.state);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Auto boundary detection failed.');
-    } finally {
-      setBusy(false);
-    }
+    const curRot = activeCvPage?.rotation_deg ?? 0;
+    const nextRot = ((curRot + delta) % 360 + 360) % 360;
+    await runProcessUpdate({
+      processing_mode: 'ai',
+      rotation_deg: nextRot,
+    });
+  };
+
+  const handlePaperSizeChange = async (nextSize: PaperTargetSize) => {
+    setPaperSize(nextSize);
+    await runProcessUpdate({
+      processing_mode: 'ai',
+      paper_size: nextSize,
+      custom_width_mm: nextSize === 'custom' ? customWidthMm : undefined,
+      custom_height_mm: nextSize === 'custom' ? customHeightMm : undefined,
+    });
   };
 
   const handleApplyEnhancement = async (overrides?: {
+    enabled?: boolean;
     mode?: CvEnhancementMode;
     brightness?: number;
     contrast?: number;
+    sharpness?: number;
     denoise?: boolean;
-    clahe?: boolean;
-    sharpen?: boolean;
-    normalize_background?: boolean;
+    grayscale?: boolean;
+    document_clarity?: boolean;
   }) => {
-    if (!activePage) return;
-    const nextMode = overrides?.mode ?? mode;
+    const nextEnabled = overrides?.enabled ?? enhancementOn;
+    const nextMode = overrides?.mode ?? enhMode;
     const nextB = overrides?.brightness ?? brightness;
     const nextC = overrides?.contrast ?? contrast;
+    const nextS = overrides?.sharpness ?? sharpness;
     const nextD = overrides?.denoise ?? denoise;
-    const nextClahe = overrides?.clahe ?? clahe;
-    const nextSharpen = overrides?.sharpen ?? sharpen;
-    const nextBg = overrides?.normalize_background ?? normalizeBg;
+    const nextG = overrides?.grayscale ?? grayscale;
+    const nextClarity = overrides?.document_clarity ?? documentClarity;
 
-    setMode(nextMode);
+    setEnhancementOn(nextEnabled);
+    setEnhMode(nextMode);
     setBrightness(nextB);
     setContrast(nextC);
+    setSharpness(nextS);
     setDenoise(nextD);
-    setClahe(nextClahe);
-    setSharpen(nextSharpen);
-    setNormalizeBg(nextBg);
+    setGrayscale(nextG);
+    setDocumentClarity(nextClarity);
 
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      const res = await enhanceCvPage(sessionId, job.id, activePage.id, {
+    await runProcessUpdate({
+      processing_mode: 'ai',
+      enhancement_enabled: nextEnabled,
+      enhancement: {
+        enabled: nextEnabled,
         mode: nextMode,
         brightness: nextB,
         contrast: nextC,
+        sharpness: nextS,
         denoise: nextD,
-        clahe: nextClahe,
-        sharpen: nextSharpen,
-        normalize_background: nextBg,
-      });
+        grayscale: nextG,
+        document_clarity: nextClarity,
+      },
+    });
+  };
+
+  const handleResetEnhancementOnly = async () => {
+    await handleApplyEnhancement({
+      enabled: false,
+      mode: 'original',
+      brightness: 0,
+      contrast: 1.0,
+      sharpness: 0.0,
+      denoise: false,
+      grayscale: false,
+      document_clarity: false,
+    });
+  };
+
+  const handleApplyChangesForPrint = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await applyCvJob(sessionId, job.id);
       onUpdated(res.job, res.state);
+      setStatusNote(
+        res.job.use_adjusted_version
+          ? 'Processed document approved and ready for printing.'
+          : 'Original document selected for printing.',
+      );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Enhancement failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to apply changes.');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRestoreOriginal = async () => {
-    if (!activePage) return;
+  const handleResetEntireJob = async () => {
     setBusy(true);
     setErrorMsg(null);
+    setShowEdgesOverlay(false);
     try {
-      const res = await resetCvPage(sessionId, job.id, activePage.id);
+      const res = activePage
+        ? await resetCvPage(sessionId, job.id, activePage.id)
+        : await resetCvJob(sessionId, job.id);
       onUpdated(res.job, res.state);
+      setModeChoice('original');
+      setStatusNote('Reset complete — restored exact original uploaded document.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to restore original image.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to reset to original.');
     } finally {
       setBusy(false);
     }
@@ -416,115 +612,716 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
     }
   };
 
-  const handleDownloadA4Image = async () => {
-    if (!activePage) return;
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      const blobUrl = await fetchCvPageImageBlobUrl(
-        sessionId,
-        job.id,
-        activePage.id,
-        isDigitalPdf ? 'raw' : 'a4',
-        { display: false, download: true },
-      );
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      const stem = (job.original_filename || job.id).replace(/\.[^/.]+$/, '');
-      a.download = `${stem}_p${activePage.page_number}_A4_300dpi.png`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to download A4 image.');
-    } finally {
-      setBusy(false);
-    }
+  const updateCornerFromPointer = (clientX: number, clientY: number) => {
+    if (draggingIdx === null || !cornerStageRef.current) return;
+    const rect = cornerStageRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    setDraftCorners((prev) => prev.map((pt, idx) => (idx === draggingIdx ? [nx, ny] : pt)));
   };
 
-  const handleRotateA4Page = async () => {
-    if (!activePage) return;
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      const res = await rotateCvPage(sessionId, job.id, activePage.id, 90);
-      onUpdated(res.job, res.state);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to rotate document.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
+  const cls = activeCvPage?.classification;
   const isDigitalPdf = activeCvPage?.source_type === 'digital_pdf';
   const quality = activeCvPage?.quality;
   const polygonPointsAttr = draftCorners.map((pt) => `${(pt[0] * 100).toFixed(2)},${(pt[1] * 100).toFixed(2)}`).join(' ');
 
+  const activeFeaturesList: string[] = [];
+  if (modeChoice === 'original' || !activeCvPage?.differs_from_original) {
+    activeFeaturesList.push('Original Document (Untouched)');
+  } else {
+    if (edgeDetectionOn) activeFeaturesList.push('Edge Detection');
+    if (autoCropOn) activeFeaturesList.push('Auto Crop');
+    if (manualCropOn) activeFeaturesList.push('Manual Crop');
+    if (perspectiveOn && (autoCropOn || manualCropOn)) activeFeaturesList.push('Perspective Correction');
+    if ((activeCvPage?.rotation_deg || 0) !== 0) activeFeaturesList.push(`Rotated ${activeCvPage?.rotation_deg}°`);
+    if (paperSize !== 'original') activeFeaturesList.push(`Paper: ${paperSize}`);
+    if (enhancementOn) activeFeaturesList.push('Image Enhancement');
+  }
+
   return (
     <Card padding="md" className="space-y-4 border-blue-200/80 bg-white">
-      {/* Studio Header & Stage Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
-        <div>
+      {/* Intelligent Document Analysis Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+        <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
+            <ScanLine className="h-4 w-4 text-blue-600" />
             <h3 className="text-sm font-extrabold text-slate-900 sm:text-base">
-              Document Processing &amp; Enhancement Workbench
+              Document Inspection &amp; Optional AI Scanning
             </h3>
             {loading || busy ? (
-              <StatusBadge status="pending" label="Processing..." />
-            ) : activeCvPage ? (
+              <StatusBadge status="pending" label="Working..." />
+            ) : cls ? (
               <StatusBadge
-                status={activeCvPage.edge_detected && !activeCvPage.needs_manual_adjustment ? 'online' : 'paused'}
-                label={
-                  isDigitalPdf
-                    ? 'Digital PDF (Vector)'
-                    : `${Math.round((activeCvPage.confidence || 0) * 100)}% Boundary`
-                }
+                status={cls.recommended_mode === 'ai' ? 'mobile' : 'online'}
+                label={cls.label}
               />
             ) : null}
-            {cvState && (
-              <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-                {cvState.processing_time_ms} ms
-              </span>
-            )}
           </div>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Stage 1 OpenCV Engine • Edge detection, 4-corner perspective crop, quality inspection &amp; enhancement
+          <p className="text-xs text-slate-600">
+            {cls?.description ||
+              'Your uploaded document is preserved unchanged by default. AI scanning tools are strictly optional.'}
           </p>
         </div>
 
-        <div className="flex w-full flex-wrap rounded-xl bg-slate-100 p-1 sm:w-auto">
-          {(
-            [
-              { id: 'processing', label: '1. Edge & Crop', icon: Crop },
-              { id: 'enhancement', label: '2. Enhance & Quality', icon: Sliders },
-              { id: 'docres', label: '3. Stage 2: DocRes', icon: Sparkles },
-              { id: 'final_preview', label: '4. Final Print PDF', icon: FileText },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition sm:flex-none ${
-                tab === id ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{label}</span>
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleResetEntireJob()}>
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>Reset</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={busy || job.selected_pages_count === 0}
+            onClick={onContinueToPrint}
+          >
+            <Printer className="h-3.5 w-3.5" />
+            <span>Continue to Print →</span>
+          </Button>
         </div>
       </div>
 
       {errorMsg && <ToastBanner type="error" message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
+      {statusNote && <ToastBanner type="info" message={statusNote} onDismiss={() => setStatusNote(null)} />}
 
-      {/* Quality & Boundary Warnings Banner (Never auto-rejects) */}
+      {/* Two Clear Primary Options: Option 1 Original (Default) vs Option 2 AI Processing */}
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void handleSelectOriginalMode()}
+          className={`flex flex-col justify-between rounded-2xl border-2 p-4 text-left transition ${
+            modeChoice === 'original'
+              ? 'border-blue-600 bg-blue-50/70 shadow-xs'
+              : 'border-slate-200 bg-white hover:border-slate-300'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-extrabold text-slate-900">
+              Option 1: Original Document (Default)
+            </span>
+            <StatusBadge
+              status={modeChoice === 'original' ? 'online' : 'pending'}
+              label={modeChoice === 'original' ? 'Active' : 'Select'}
+              dot={false}
+            />
+          </div>
+          <p className="mt-1.5 text-xs text-slate-600">
+            Keep the uploaded image or PDF exactly as it is — zero auto-cropping, zero edge detection, and zero color/contrast changes. Preserves original quality and aspect ratio.
+          </p>
+        </button>
+
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void handleSelectAiMode()}
+          className={`flex flex-col justify-between rounded-2xl border-2 p-4 text-left transition ${
+            modeChoice === 'ai'
+              ? 'border-indigo-600 bg-indigo-50/60 shadow-xs'
+              : 'border-slate-200 bg-white hover:border-slate-300'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-extrabold text-slate-900">
+              Option 2: AI Document Processing (Optional)
+            </span>
+            <StatusBadge
+              status={modeChoice === 'ai' ? 'mobile' : 'pending'}
+              label={modeChoice === 'ai' ? 'Active' : 'Customize'}
+              dot={false}
+            />
+          </div>
+          <p className="mt-1.5 text-xs text-slate-600">
+            Explicitly choose independent tools: Edge Detection, Auto-Cropping, Perspective Correction, Manual 4-Corner Crop, or separate Image Enhancement.
+          </p>
+        </button>
+      </div>
+
+      {/* OPTION 1 VIEW: Clean Original Confirmation */}
+      {modeChoice === 'original' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-xs text-emerald-950">
+          <div className="flex items-start gap-2.5">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+            <div>
+              <p className="font-bold">Original Document Ready for Printing</p>
+              <p className="text-emerald-800">
+                No AI cropping or image enhancement has been applied. Proceed directly to print or switch to Option 2 if you want to adjust a photographed document.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" onClick={() => setShowFinalPdf((v) => !v)}>
+              <Eye className="h-3.5 w-3.5" />
+              <span>{showFinalPdf ? 'Hide Print PDF' : 'Inspect Print PDF'}</span>
+            </Button>
+            <Button size="sm" variant="primary" onClick={onContinueToPrint}>
+              <Printer className="h-3.5 w-3.5" />
+              <span>Proceed to Print →</span>
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* OPTION 2 VIEW: Independent User-Controlled AI Tools */}
+      {modeChoice === 'ai' && (
+        <div className="space-y-4">
+          {isDigitalPdf ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-xs text-emerald-950">
+              <div className="flex items-center gap-2.5">
+                <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
+                <div>
+                  <p className="font-bold">Well-Defined Vector PDF — Layout &amp; Dimensions Preserved</p>
+                  <p className="text-emerald-800">
+                    Vector PDFs do not require raster edge detection or enhancement. You can rotate pages below if needed.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleRotate(-90)}>
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Rotate Left</span>
+                </Button>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleRotate(90)}>
+                  <RotateCw className="h-3.5 w-3.5" />
+                  <span>Rotate Right</span>
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Low-confidence warning asking user to adjust corners manually */}
+              {activeCvPage?.needs_manual_adjustment && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                    <span>
+                      {activeCvPage.reason ||
+                        'Document boundaries had low confidence. Original image is shown — please adjust the 4 corners manually.'}
+                    </span>
+                  </div>
+                  {!manualCropOn && (
+                    <Button size="sm" variant="outline" onClick={() => void handleToggleManualCrop(true)}>
+                      <Crop className="h-3.5 w-3.5" />
+                      <span>Adjust Corners Manually</span>
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              {/* Independent Feature Control Bar */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-3">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                  Select AI Tools Independently (No Auto-Enhancement)
+                </p>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-800 hover:border-blue-400">
+                    <input
+                      type="checkbox"
+                      checked={edgeDetectionOn}
+                      disabled={busy}
+                      onChange={(e) => void handleToggleEdgeDetection(e.target.checked)}
+                      className="accent-blue-600"
+                    />
+                    <span>Automatic Edge Detection</span>
+                  </label>
+
+                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-800 hover:border-blue-400">
+                    <input
+                      type="checkbox"
+                      checked={autoCropOn}
+                      disabled={busy}
+                      onChange={(e) => void handleToggleAutoCrop(e.target.checked)}
+                      className="accent-blue-600"
+                    />
+                    <span>Automatic Cropping</span>
+                  </label>
+
+                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-800 hover:border-blue-400">
+                    <input
+                      type="checkbox"
+                      checked={perspectiveOn}
+                      disabled={busy}
+                      onChange={(e) => void handleTogglePerspective(e.target.checked)}
+                      className="accent-blue-600"
+                    />
+                    <span>Perspective Correction</span>
+                  </label>
+
+                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-800 hover:border-blue-400">
+                    <input
+                      type="checkbox"
+                      checked={manualCropOn}
+                      disabled={busy}
+                      onChange={(e) => void handleToggleManualCrop(e.target.checked)}
+                      className="accent-blue-600"
+                    />
+                    <span>Manual Crop</span>
+                  </label>
+
+                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-indigo-200 bg-white px-3 py-2.5 text-xs font-bold text-indigo-900 hover:border-indigo-400">
+                    <input
+                      type="checkbox"
+                      checked={enhancementOn}
+                      disabled={busy}
+                      onChange={(e) => void handleApplyEnhancement({ enabled: e.target.checked })}
+                      className="accent-indigo-600"
+                    />
+                    <span>Image Enhancement</span>
+                  </label>
+                </div>
+
+                {/* Target Document Dimensions & Rotation */}
+                <div className="flex flex-wrap items-center gap-2 border-t border-slate-200/80 pt-2.5 text-xs">
+                  <span className="font-bold text-slate-700">Output Dimensions:</span>
+                  <select
+                    value={paperSize}
+                    disabled={busy}
+                    onChange={(e) => void handlePaperSizeChange(e.target.value as PaperTargetSize)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800"
+                    aria-label="Target document dimensions"
+                  >
+                    {PAPER_SIZE_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  {paperSize === 'custom' && (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={40}
+                        max={1200}
+                        value={customWidthMm}
+                        onChange={(e) => setCustomWidthMm(Number(e.target.value))}
+                        className="w-16 rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                        aria-label="Custom width mm"
+                      />
+                      <span>×</span>
+                      <input
+                        type="number"
+                        min={40}
+                        max={1600}
+                        value={customHeightMm}
+                        onChange={(e) => setCustomHeightMm(Number(e.target.value))}
+                        className="w-16 rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                        aria-label="Custom height mm"
+                      />
+                      <span>mm</span>
+                      <Button size="sm" variant="outline" disabled={busy} onClick={() => void handlePaperSizeChange('custom')}>
+                        Set
+                      </Button>
+                    </div>
+                  )}
+
+                  <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                    <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleRotate(-90)}>
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Rotate -90°</span>
+                    </Button>
+                    <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleRotate(90)}>
+                      <RotateCw className="h-3.5 w-3.5" />
+                      <span>Rotate +90°</span>
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Boundary / Manual 4-Corner Workspace + Before/After Preview */}
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                {/* Left: Original Image + Edge Overlay / Draggable 4 Corners */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                      Original Document {manualCropOn || edgeDetectionOn ? '• 4-Corner Boundaries' : ''}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowEdgesOverlay((v) => !v)}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                          showEdgesOverlay
+                            ? 'border-emerald-600 bg-emerald-50 text-emerald-700'
+                            : 'border-slate-200 bg-white text-slate-600'
+                        }`}
+                      >
+                        {showEdgesOverlay ? 'Showing Edge Map' : 'Show Canny Edges'}
+                      </button>
+                      {(manualCropOn || activeCvPage?.cropped) && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void resetCropOnly()}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-600 hover:bg-slate-50"
+                        >
+                          Reset Crop
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-slate-200 bg-slate-900/95 p-3">
+                    {rawUrl ? (
+                      <div
+                        ref={cornerStageRef}
+                        onPointerMove={(e) => draggingIdx !== null && updateCornerFromPointer(e.clientX, e.clientY)}
+                        onPointerUp={() => setDraggingIdx(null)}
+                        onPointerLeave={() => setDraggingIdx(null)}
+                        className="relative inline-block touch-none select-none overflow-hidden rounded-lg"
+                      >
+                        <img
+                          src={showEdgesOverlay && edgesUrl ? edgesUrl : rawUrl}
+                          alt="Original document"
+                          className="max-h-[340px] w-auto object-contain pointer-events-none"
+                        />
+                        {(edgeDetectionOn || manualCropOn || autoCropOn) && (
+                          <svg
+                            viewBox="0 0 100 100"
+                            preserveAspectRatio="none"
+                            className="pointer-events-none absolute inset-0 h-full w-full"
+                          >
+                            <polygon
+                              points={polygonPointsAttr}
+                              fill="rgba(37, 99, 235, 0.14)"
+                              stroke={activeCvPage?.needs_manual_adjustment ? '#f59e0b' : '#22c55e'}
+                              strokeWidth="0.9"
+                            />
+                          </svg>
+                        )}
+                        {manualCropOn &&
+                          draftCorners.map((pt, idx) => (
+                            <button
+                              key={CORNER_LABELS[idx]}
+                              type="button"
+                              onPointerDown={(e) => {
+                                e.preventDefault();
+                                setDraggingIdx(idx);
+                              }}
+                              title={`Drag ${CORNER_LABELS[idx]} corner`}
+                              style={{
+                                left: `${pt[0] * 100}%`,
+                                top: `${pt[1] * 100}%`,
+                              }}
+                              className="absolute -translate-x-1/2 -translate-y-1/2 flex h-6 w-6 cursor-grab items-center justify-center rounded-full border-2 border-white bg-blue-600 text-[9px] font-extrabold text-white shadow-md active:cursor-grabbing"
+                            >
+                              {CORNER_LABELS[idx]}
+                            </button>
+                          ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-300">Loading original preview...</p>
+                    )}
+                  </div>
+
+                  {manualCropOn && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button size="sm" variant="primary" disabled={busy} onClick={() => void applyManualCrop()}>
+                        <Crop className="h-3.5 w-3.5" />
+                        <span>Apply Manual Crop</span>
+                      </Button>
+                      <Button size="sm" variant="outline" disabled={busy} onClick={() => void resetCropOnly()}>
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>Reset Crop</span>
+                      </Button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Right: Processed Document & Interactive Before/After Slider */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold uppercase tracking-wider text-slate-600">
+                      Processed Preview (Before / After)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setPreviewZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                      >
+                        <ZoomOut className="h-3.5 w-3.5" />
+                      </Button>
+                      <span className="text-[11px] font-bold tabular-nums">{Math.round(previewZoom * 100)}%</span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setPreviewZoom((z) => Math.min(2.0, Number((z + 0.25).toFixed(2))))}
+                      >
+                        <ZoomIn className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="flex min-h-[260px] items-center justify-center overflow-auto rounded-xl border border-slate-200 bg-slate-100 p-3">
+                    {rawUrl && processedUrl ? (
+                      activeCvPage?.differs_from_original ? (
+                        <div className="relative inline-block overflow-hidden rounded-lg border border-slate-300 bg-white shadow-sm">
+                          <img
+                            src={rawUrl}
+                            alt="Original document"
+                            className="max-h-[340px] w-auto object-contain"
+                            style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center' }}
+                          />
+                          <div className="absolute inset-y-0 left-0 overflow-hidden" style={{ width: `${compareSlider}%` }}>
+                            <img
+                              src={processedUrl}
+                              alt="Processed document"
+                              className="h-full max-h-[340px] max-w-none object-contain"
+                              style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center' }}
+                            />
+                          </div>
+                          <div className="pointer-events-none absolute inset-y-0 w-0.5 bg-blue-600 shadow" style={{ left: `${compareSlider}%` }} />
+                          <span className="pointer-events-none absolute left-2 top-2 rounded bg-blue-600/90 px-2 py-0.5 text-[10px] font-bold text-white">
+                            Processed
+                          </span>
+                          <span className="pointer-events-none absolute right-2 top-2 rounded bg-slate-900/75 px-2 py-0.5 text-[10px] font-bold text-white">
+                            Original
+                          </span>
+                        </div>
+                      ) : (
+                        <img
+                          src={processedUrl}
+                          alt="Untouched preview"
+                          className="max-h-[340px] w-auto rounded-lg border border-slate-300 bg-white shadow-xs object-contain"
+                          style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center' }}
+                        />
+                      )
+                    ) : (
+                      <p className="text-xs text-slate-500">Preparing preview...</p>
+                    )}
+                  </div>
+
+                  {activeCvPage?.differs_from_original && (
+                    <div className="flex items-center justify-end gap-2 text-xs">
+                      <span className="text-slate-500">Before / After Split: {compareSlider}%</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={compareSlider}
+                        onChange={(e) => setCompareSlider(Number(e.target.value))}
+                        className="w-32 accent-blue-600"
+                        aria-label="Before and after split slider"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* COMPLETELY SEPARATE IMAGE ENHANCEMENT PANEL */}
+              {enhancementOn && (
+                <div className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sliders className="h-4 w-4 text-indigo-600" />
+                      <h4 className="text-xs font-extrabold uppercase tracking-wider text-indigo-950">
+                        Optional Image Enhancement (Independent Controls)
+                      </h4>
+                    </div>
+                    <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleResetEnhancementOnly()}>
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Reset Enhancement</span>
+                    </Button>
+                  </div>
+
+                  {/* Quick Tone Presets */}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {ENHANCEMENT_PRESETS.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleApplyEnhancement({ enabled: true, mode: m.id })}
+                        className={`rounded-xl border p-2.5 text-left transition ${
+                          enhMode === m.id
+                            ? 'border-indigo-600 bg-white text-indigo-950 shadow-2xs'
+                            : 'border-slate-200 bg-white/70 text-slate-700 hover:border-slate-300'
+                        }`}
+                      >
+                        <p className="text-xs font-extrabold">{m.label}</p>
+                        <p className="text-[11px] text-slate-500">{m.desc}</p>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Individual Controls: Brightness, Contrast, Sharpness, Noise Reduction, Grayscale, Document Clarity */}
+                  <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-3.5 sm:grid-cols-3">
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-xs font-bold text-slate-700">
+                        <label htmlFor="cv-brightness">Brightness</label>
+                        <span className="tabular-nums">{brightness > 0 ? `+${brightness}` : brightness}</span>
+                      </div>
+                      <input
+                        id="cv-brightness"
+                        type="range"
+                        min={-60}
+                        max={60}
+                        step={5}
+                        value={brightness}
+                        onChange={(e) => setBrightness(Number(e.target.value))}
+                        className="w-full accent-indigo-600"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-xs font-bold text-slate-700">
+                        <label htmlFor="cv-contrast">Contrast</label>
+                        <span className="tabular-nums">{contrast.toFixed(2)}×</span>
+                      </div>
+                      <input
+                        id="cv-contrast"
+                        type="range"
+                        min={0.6}
+                        max={1.8}
+                        step={0.05}
+                        value={contrast}
+                        onChange={(e) => setContrast(Number(e.target.value))}
+                        className="w-full accent-indigo-600"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-xs font-bold text-slate-700">
+                        <label htmlFor="cv-sharpness">Sharpness</label>
+                        <span className="tabular-nums">{sharpness.toFixed(2)}</span>
+                      </div>
+                      <input
+                        id="cv-sharpness"
+                        type="range"
+                        min={0}
+                        max={1.5}
+                        step={0.1}
+                        value={sharpness}
+                        onChange={(e) => setSharpness(Number(e.target.value))}
+                        className="w-full accent-indigo-600"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 sm:col-span-3">
+                      <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={denoise}
+                          onChange={(e) => setDenoise(e.target.checked)}
+                          className="accent-indigo-600"
+                        />
+                        <span>Noise Reduction</span>
+                      </label>
+
+                      <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={grayscale}
+                          onChange={(e) => setGrayscale(e.target.checked)}
+                          className="accent-indigo-600"
+                        />
+                        <span>Grayscale</span>
+                      </label>
+
+                      <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={documentClarity}
+                          onChange={(e) => setDocumentClarity(e.target.checked)}
+                          className="accent-indigo-600"
+                        />
+                        <span>Document Clarity</span>
+                      </label>
+
+                      <div className="ml-auto flex gap-2">
+                        <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleApplyEnhancement({ enabled: true })}>
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>Apply Enhancement</span>
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Optional Stage 2 DocRes Restoration Accordion */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvancedDocRes((v) => !v)}
+                    className="flex items-center gap-2 text-xs font-bold text-slate-700 hover:text-slate-950"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+                    <span>{showAdvancedDocRes ? 'Hide Advanced Stage 2 Restoration (DocRes)' : 'Show Advanced Stage 2 Restoration (DocRes)'}</span>
+                  </button>
+                  {docresCaps && (
+                    <StatusBadge
+                      status={docresCaps.available ? 'online' : 'paused'}
+                      label={docresCaps.available ? `DocRes (${docresCaps.device.toUpperCase()})` : 'OpenCV Fallback'}
+                    />
+                  )}
+                </div>
+
+                {showAdvancedDocRes && (
+                  <div className="mt-3 space-y-3 border-t border-slate-200 pt-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={docresTask}
+                        onChange={(e) => setDocresTask(e.target.value as DocResTask)}
+                        className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-800"
+                      >
+                        {DOCRES_TASKS.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.label} — {t.desc}
+                          </option>
+                        ))}
+                      </select>
+                      <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleRunDocRes()}>
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>Run Stage 2</span>
+                      </Button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                      {[
+                        { key: 'original' as const, title: 'Original', img: rawUrl },
+                        { key: 'opencv' as const, title: 'OpenCV Output', img: opencvUrl || processedUrl },
+                        { key: 'docres' as const, title: 'Stage 2 DocRes', img: docresUrl },
+                      ].map((card) => {
+                        const sel = (activeCvPage?.selected_output || 'original') === card.key;
+                        return (
+                          <div key={card.key} className={`rounded-xl border p-2.5 ${sel ? 'border-blue-600 bg-blue-50/40' : 'border-slate-200 bg-white'}`}>
+                            <p className="mb-1.5 text-xs font-bold text-slate-800">{card.title}</p>
+                            <div className="mb-2 flex h-32 items-center justify-center rounded bg-slate-100 p-1">
+                              {card.img ? (
+                                <img src={card.img} alt={card.title} className="max-h-full w-auto object-contain" />
+                              ) : (
+                                <span className="text-[11px] text-slate-400">Not generated</span>
+                              )}
+                            </div>
+                            <Button
+                              size="sm"
+                              variant={sel ? 'primary' : 'outline'}
+                              disabled={busy || (card.key === 'docres' && !docresUrl)}
+                              onClick={() => void handleSelectPreferred(card.key)}
+                            >
+                              {sel ? 'Selected' : `Use ${card.title}`}
+                            </Button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Quality Telemetry Notice (Advisory only) */}
       {quality && quality.warnings.length > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50/90 p-3 text-xs text-amber-950 space-y-1">
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950 space-y-1">
           <div className="flex items-center gap-1.5 font-bold text-amber-800">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>Document Quality Notices ({quality.width_px}×{quality.height_px}px • ~{quality.estimated_dpi} DPI)</span>
+            <span>Document Notice ({quality.width_px}×{quality.height_px}px • ~{quality.estimated_dpi} DPI)</span>
           </div>
           {quality.warnings.map((w, i) => (
             <p key={i} className="pl-5 text-amber-900">
@@ -534,579 +1331,63 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
         </div>
       )}
 
-      {/* TAB 1 (Page 2): Processing, 4-Corner Visualization & Manual Crop Correction */}
-      {tab === 'processing' && (
-        <div className="space-y-4">
-          {isDigitalPdf ? (
-            <div className="flex items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-sm text-emerald-950">
-              <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
-              <div>
-                <p className="font-bold">Digital PDF Detected — Lossless Layout Preserved</p>
-                <p className="text-xs text-emerald-800">
-                  Native PDF text and graphics do not need edge cropping or perspective warping.
-                </p>
-              </div>
-            </div>
+      {/* Summary of Selected Options & Approval Footer */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="font-bold text-slate-700">Selected Options:</span>
+          {activeFeaturesList.map((feat) => (
+            <span
+              key={feat}
+              className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-700"
+            >
+              {feat}
+            </span>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleSelectOriginalMode()}>
+            <span>Use Original</span>
+          </Button>
+          {modeChoice === 'ai' && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleApplyChangesForPrint()}>
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+              <span>Apply Changes</span>
+            </Button>
+          )}
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleResetEntireJob()}>
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>Reset</span>
+          </Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => setShowFinalPdf((v) => !v)}>
+            <FileText className="h-3.5 w-3.5" />
+            <span>{showFinalPdf ? 'Hide Final PDF' : 'Final Preview'}</span>
+          </Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleDownloadPdf()}>
+            <Download className="h-3.5 w-3.5" />
+            <span>Download PDF</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={busy || job.selected_pages_count === 0}
+            onClick={onContinueToPrint}
+          >
+            <Printer className="h-3.5 w-3.5" />
+            <span>Continue to Print →</span>
+          </Button>
+        </div>
+      </div>
+
+      {showFinalPdf && (
+        <div className="rounded-xl border border-slate-300 bg-white p-2">
+          {finalPdfUrl ? (
+            <iframe src={finalPdfUrl} title="Final Print-Ready PDF" className="h-[420px] w-full rounded-lg" />
           ) : (
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {/* Left: Original + Interactive 4-Corner Overlay */}
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
-                    Detected 4 Corners (Drag handles to adjust)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowEdgesOverlay((v) => !v)}
-                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
-                      showEdgesOverlay
-                        ? 'border-emerald-600 bg-emerald-50 text-emerald-700'
-                        : 'border-slate-200 bg-white text-slate-600'
-                    }`}
-                  >
-                    {showEdgesOverlay ? 'Showing Edge Map' : 'Show Canny Edges'}
-                  </button>
-                </div>
-
-                <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-slate-200 bg-slate-900/95 p-3">
-                  {rawUrl ? (
-                    <div
-                      ref={cornerStageRef}
-                      onPointerMove={(e) => draggingIdx !== null && updateCornerFromPointer(e.clientX, e.clientY)}
-                      onPointerUp={() => setDraggingIdx(null)}
-                      onPointerLeave={() => setDraggingIdx(null)}
-                      className="relative inline-block touch-none select-none overflow-hidden rounded-lg"
-                    >
-                      <img
-                        src={showEdgesOverlay && edgesUrl ? edgesUrl : rawUrl}
-                        alt="Original with corner handles"
-                        className="max-h-[340px] w-auto object-contain pointer-events-none"
-                      />
-                      <svg
-                        viewBox="0 0 100 100"
-                        preserveAspectRatio="none"
-                        className="pointer-events-none absolute inset-0 h-full w-full"
-                      >
-                        <polygon
-                          points={polygonPointsAttr}
-                          fill="rgba(37, 99, 235, 0.14)"
-                          stroke={activeCvPage?.needs_manual_adjustment ? '#f59e0b' : '#22c55e'}
-                          strokeWidth="0.9"
-                        />
-                      </svg>
-                      {draftCorners.map((pt, idx) => (
-                        <button
-                          key={CORNER_LABELS[idx]}
-                          type="button"
-                          onPointerDown={(e) => {
-                            e.preventDefault();
-                            setDraggingIdx(idx);
-                          }}
-                          title={`Drag ${CORNER_LABELS[idx]} corner`}
-                          style={{
-                            left: `${pt[0] * 100}%`,
-                            top: `${pt[1] * 100}%`,
-                          }}
-                          className="absolute -translate-x-1/2 -translate-y-1/2 flex h-6 w-6 cursor-grab items-center justify-center rounded-full border-2 border-white bg-blue-600 text-[9px] font-extrabold text-white shadow-md active:cursor-grabbing"
-                        >
-                          {CORNER_LABELS[idx]}
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="text-xs text-slate-300">Analyzing document boundaries...</p>
-                  )}
-                </div>
-              </div>
-
-              {/* Right: Perspective Cropped Output & Controls */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
-                    Perspective Corrected Output
-                  </span>
-                  {activeCvPage && (
-                    <span className="text-[11px] font-semibold text-slate-500">
-                      Method: {activeCvPage.method}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-slate-200 bg-slate-100 p-3">
-                  {enhancedUrl || croppedUrl ? (
-                    <img
-                      src={enhancedUrl || croppedUrl || ''}
-                      alt="Perspective corrected document output"
-                      className="max-h-[340px] w-auto rounded-lg border border-slate-300 bg-white shadow-xs object-contain"
-                    />
-                  ) : (
-                    <p className="text-xs text-slate-500">Preparing crop preview...</p>
-                  )}
-                </div>
-              </div>
+            <div className="flex h-[240px] items-center justify-center text-xs text-slate-500">
+              Generating final print-ready PDF preview...
             </div>
           )}
-
-          {!isDigitalPdf && (
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="primary" disabled={busy} onClick={() => void applyManualCrop()}>
-                  <Crop className="h-4 w-4" />
-                  <span>Apply Corner Crop</span>
-                </Button>
-                <Button size="sm" variant="outline" disabled={busy} onClick={() => void autoRedetectCrop()}>
-                  <RefreshCw className="h-4 w-4" />
-                  <span>Auto Re-Detect</span>
-                </Button>
-                <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleRestoreOriginal()}>
-                  <RotateCcw className="h-4 w-4" />
-                  <span>Restore Original</span>
-                </Button>
-              </div>
-              <Button size="sm" variant="outline" onClick={() => setTab('enhancement')}>
-                <Sparkles className="h-4 w-4 text-blue-600" />
-                <span>Next: Enhance &amp; Quality →</span>
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* TAB 2 (Page 3): Image Enhancement & Document Quality Metrics */}
-      {tab === 'enhancement' && (
-        <div className="space-y-4">
-          {!isDigitalPdf && (
-            <>
-              {/* Processing Modes */}
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {ENHANCEMENT_MODES.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleApplyEnhancement({ mode: m.id })}
-                    className={`rounded-xl border p-2.5 text-left transition ${
-                      mode === m.id
-                        ? 'border-blue-600 bg-blue-50 text-blue-950 shadow-2xs'
-                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
-                    }`}
-                  >
-                    <p className="text-xs font-extrabold">{m.label}</p>
-                    <p className="text-[11px] text-slate-500">{m.desc}</p>
-                  </button>
-                ))}
-              </div>
-
-              {/* Sliders & Toggles */}
-              <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <div className="flex justify-between text-xs font-bold text-slate-700">
-                    <label htmlFor="cv-brightness">Brightness</label>
-                    <span className="tabular-nums">{brightness > 0 ? `+${brightness}` : brightness}</span>
-                  </div>
-                  <input
-                    id="cv-brightness"
-                    type="range"
-                    min={-60}
-                    max={60}
-                    step={5}
-                    value={brightness}
-                    onChange={(e) => setBrightness(Number(e.target.value))}
-                    className="w-full accent-blue-600"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex justify-between text-xs font-bold text-slate-700">
-                    <label htmlFor="cv-contrast">Contrast</label>
-                    <span className="tabular-nums">{contrast.toFixed(2)}×</span>
-                  </div>
-                  <input
-                    id="cv-contrast"
-                    type="range"
-                    min={0.6}
-                    max={1.8}
-                    step={0.05}
-                    value={contrast}
-                    onChange={(e) => setContrast(Number(e.target.value))}
-                    className="w-full accent-blue-600"
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
-                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={denoise}
-                      onChange={(e) => setDenoise(e.target.checked)}
-                      className="accent-blue-600"
-                    />
-                    <span>Noise Reduction</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={clahe}
-                      onChange={(e) => setClahe(e.target.checked)}
-                      className="accent-blue-600"
-                    />
-                    <span>CLAHE Contrast</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={sharpen}
-                      onChange={(e) => setSharpen(e.target.checked)}
-                      className="accent-blue-600"
-                    />
-                    <span>Sharpen Text</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={normalizeBg}
-                      onChange={(e) => setNormalizeBg(e.target.checked)}
-                      className="accent-blue-600"
-                    />
-                    <span>Even Lighting</span>
-                  </label>
-
-                  <div className="ml-auto flex gap-2">
-                    <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleApplyEnhancement()}>
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>Apply Sliders</span>
-                    </Button>
-                    <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleRestoreOriginal()}>
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      <span>Restore Original</span>
-                    </Button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Interactive Original vs Processed Comparison Slider */}
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-bold uppercase tracking-wider text-slate-600">
-                    Before / After Comparison
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-slate-500">Split: {compareSlider}%</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={compareSlider}
-                      onChange={(e) => setCompareSlider(Number(e.target.value))}
-                      className="w-28 accent-blue-600"
-                      aria-label="Before and after split slider"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex min-h-[280px] items-center justify-center rounded-xl border border-slate-200 bg-slate-100 p-3">
-                  {croppedUrl && enhancedUrl ? (
-                    <div className="relative inline-block overflow-hidden rounded-lg border border-slate-300 bg-white shadow-sm">
-                      <img src={croppedUrl} alt="Uncorrected base" className="max-h-[380px] w-auto object-contain" />
-                      <div
-                        className="absolute inset-y-0 left-0 overflow-hidden"
-                        style={{ width: `${compareSlider}%` }}
-                      >
-                        <img
-                          src={enhancedUrl}
-                          alt="Enhanced result"
-                          className="h-full max-h-[380px] max-w-none object-contain"
-                        />
-                      </div>
-                      <div
-                        className="pointer-events-none absolute inset-y-0 w-0.5 bg-blue-600 shadow"
-                        style={{ left: `${compareSlider}%` }}
-                      />
-                      <span className="pointer-events-none absolute left-2 top-2 rounded bg-blue-600/90 px-2 py-0.5 text-[10px] font-bold text-white">
-                        Processed
-                      </span>
-                      <span className="pointer-events-none absolute right-2 top-2 rounded bg-slate-900/75 px-2 py-0.5 text-[10px] font-bold text-white">
-                        Before
-                      </span>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-slate-500">Loading comparison preview...</p>
-                  )}
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* Quality Telemetry Readout */}
-          {quality && (
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              {[
-                ['Sharpness (Laplacian)', `${quality.blur_variance}`, quality.is_blurry ? 'Blurry' : 'Crisp'],
-                ['Resolution', `${quality.width_px}×${quality.height_px}`, `~${quality.estimated_dpi} DPI`],
-                ['Brightness Mean', `${quality.brightness_mean}`, quality.is_too_dark ? 'Dark' : 'Balanced'],
-                ['Contrast Range', `${quality.contrast_range}`, quality.is_low_contrast ? 'Low' : 'Clear'],
-              ].map(([title, val, sub]) => (
-                <div key={title} className="rounded-xl border border-slate-200 bg-white p-2.5">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">{title}</p>
-                  <p className="mt-0.5 text-sm font-extrabold tabular-nums text-slate-900">{val}</p>
-                  <p className="text-[11px] font-semibold text-slate-500">{sub}</p>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="flex justify-end">
-            <Button size="sm" variant="primary" onClick={() => setTab('docres')}>
-              <Sparkles className="h-4 w-4" />
-              <span>Next: Stage 2 DocRes Comparison →</span>
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 3: Stage 2 DocRes Restoration & OpenCV vs DocRes Comparison */}
-      {tab === 'docres' && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-extrabold text-slate-900">
-                  Stage 2 — DocRes Pretrained Restoration (Restormer + MBD)
-                </span>
-                {docresCaps && (
-                  <StatusBadge
-                    status={docresCaps.available ? 'online' : 'paused'}
-                    label={
-                      docresCaps.available
-                        ? `DocRes Active (${docresCaps.device.toUpperCase()})`
-                        : 'OpenCV Fallback Mode'
-                    }
-                  />
-                )}
-              </div>
-              <p className="text-[11px] text-slate-600">
-                {docresCaps?.available
-                  ? `Running local DocRes weights on ${docresCaps.device.toUpperCase()} (${docresCaps.available_ram_gb} GB RAM).`
-                  : docresCaps?.reason ||
-                    'DocRes PyTorch weights are not installed on this runtime; retaining local OpenCV fallbacks.'}
-              </p>
-            </div>
-
-            {!isDigitalPdf && (
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  value={docresTask}
-                  onChange={(e) => setDocresTask(e.target.value as DocResTask)}
-                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-800"
-                  aria-label="DocRes restoration task"
-                >
-                  {DOCRES_TASKS.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.label} — {t.desc}
-                    </option>
-                  ))}
-                </select>
-                <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleRunDocRes()}>
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>Run Stage 2</span>
-                </Button>
-              </div>
-            )}
-          </div>
-
-          {!isDigitalPdf && (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              {[
-                {
-                  key: 'original' as const,
-                  title: '1. Original Document',
-                  subtitle: 'Untouched camera / PDF upload',
-                  imgUrl: rawUrl,
-                },
-                {
-                  key: 'opencv' as const,
-                  title: '2. Stage 1 OpenCV Enhanced',
-                  subtitle: `Mode: ${activeCvPage?.enhancement.mode || 'original'}`,
-                  imgUrl: opencvUrl || croppedUrl,
-                },
-                {
-                  key: 'docres' as const,
-                  title:
-                    activeCvPage?.docres?.executed_engine === 'docres'
-                      ? '3. Stage 2 DocRes Enhanced'
-                      : '3. Stage 2 Result (OpenCV Fallback)',
-                  subtitle: activeCvPage?.docres
-                    ? `Task: ${activeCvPage.docres.task} • ${activeCvPage.docres.executed_engine}`
-                    : 'Click "Run Stage 2" to generate',
-                  imgUrl: docresUrl,
-                },
-              ].map((card) => {
-                const isSelected = (activeCvPage?.selected_output || 'opencv') === card.key;
-                const canSelect = card.key !== 'docres' || Boolean(docresUrl);
-                return (
-                  <div
-                    key={card.key}
-                    className={`flex flex-col justify-between rounded-xl border p-3 transition ${
-                      isSelected ? 'border-blue-600 bg-blue-50/40 shadow-2xs' : 'border-slate-200 bg-white'
-                    }`}
-                  >
-                    <div className="mb-2">
-                      <div className="flex items-center justify-between gap-1">
-                        <p className="text-xs font-extrabold text-slate-900">{card.title}</p>
-                        {isSelected && <StatusBadge status="online" label="Active" dot={false} />}
-                      </div>
-                      <p className="text-[11px] text-slate-500">{card.subtitle}</p>
-                    </div>
-
-                    <div className="mb-3 flex h-48 items-center justify-center rounded-lg border border-slate-200 bg-slate-100 p-2">
-                      {card.imgUrl ? (
-                        <img
-                          src={card.imgUrl}
-                          alt={card.title}
-                          className="max-h-full w-auto rounded object-contain bg-white"
-                        />
-                      ) : (
-                        <span className="text-xs text-slate-400">Not generated yet</span>
-                      )}
-                    </div>
-
-                    <Button
-                      size="sm"
-                      variant={isSelected ? 'primary' : 'outline'}
-                      disabled={busy || !canSelect}
-                      onClick={() => void handleSelectPreferred(card.key)}
-                    >
-                      {isSelected ? 'Selected for Printing' : `Use ${card.key === 'original' ? 'Original' : card.key === 'opencv' ? 'OpenCV' : 'Stage 2 Output'}`}
-                    </Button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {activeCvPage?.docres?.notes?.length ? (
-            <p className="text-xs text-slate-600">{activeCvPage.docres.notes.join(' ')}</p>
-          ) : null}
-
-          <div className="flex justify-end">
-            <Button size="sm" variant="primary" onClick={() => setTab('final_preview')}>
-              <Eye className="h-4 w-4" />
-              <span>Next: Final Print-Ready PDF →</span>
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 4 (Page 4): Final A4 Print-Ready Preview, Zoom, Rotate, Crop, Reprocess, Download & Print */}
-      {tab === 'final_preview' && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <div className="text-xs text-slate-600">
-              <strong className="text-slate-900">Final A4 Print-Ready Sheet</strong> •{' '}
-              {activeCvPage?.a4_output
-                ? `${activeCvPage.a4_output.width_mm}×${activeCvPage.a4_output.height_mm} mm (${activeCvPage.a4_output.width_px}×${activeCvPage.a4_output.height_px} px @ ${activeCvPage.a4_output.dpi} DPI)`
-                : '210×297 mm (2480×3508 px @ 300 DPI)'}{' '}
-              • {job.selected_pages_count} of {job.total_pages} page(s)
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleRotateA4Page()}>
-                <RotateCw className="h-4 w-4" />
-                <span>Rotate 90°</span>
-              </Button>
-              {!isDigitalPdf && (
-                <>
-                  <Button size="sm" variant="outline" disabled={busy} onClick={() => setTab('processing')}>
-                    <Crop className="h-4 w-4" />
-                    <span>Adjust Crop</span>
-                  </Button>
-                  <Button size="sm" variant="outline" disabled={busy} onClick={() => void autoRedetectCrop()}>
-                    <RefreshCw className="h-4 w-4" />
-                    <span>Reprocess</span>
-                  </Button>
-                  <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleDownloadA4Image()}>
-                    <Download className="h-4 w-4" />
-                    <span>Download A4 PNG</span>
-                  </Button>
-                </>
-              )}
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void handleDownloadPdf()}>
-                <Download className="h-4 w-4" />
-                <span>Download PDF</span>
-              </Button>
-              <Button size="sm" variant="primary" disabled={busy || job.selected_pages_count === 0} onClick={onContinueToPrint}>
-                <Printer className="h-4 w-4" />
-                <span>Print Final Result →</span>
-              </Button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <div className="flex flex-col rounded-xl border border-slate-200 bg-slate-100 p-3">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Final A4 Sheet Preview (Page {activePage?.page_number || 1})
-                </p>
-                <div className="flex items-center gap-1">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setFinalZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
-                    title="Zoom out"
-                  >
-                    <ZoomOut className="h-3.5 w-3.5" />
-                  </Button>
-                  <button
-                    type="button"
-                    onClick={() => setFinalZoom(1.0)}
-                    className="min-w-11 rounded px-1.5 py-0.5 text-center text-[11px] font-bold tabular-nums text-slate-700 hover:bg-white"
-                    title="Reset zoom"
-                  >
-                    {Math.round(finalZoom * 100)}%
-                  </button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setFinalZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
-                    title="Zoom in"
-                  >
-                    <ZoomIn className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </div>
-              <div className="flex h-[420px] items-center justify-center overflow-auto rounded-lg border border-slate-200 bg-slate-200/70 p-3">
-                {a4Url || enhancedUrl || croppedUrl ? (
-                  <img
-                    src={a4Url || enhancedUrl || croppedUrl || ''}
-                    alt="Final A4 fitted document preview"
-                    className="max-h-[390px] w-auto border border-slate-300 bg-white shadow-md object-contain transition-transform"
-                    style={{
-                      transform: `scale(${finalZoom})`,
-                      transformOrigin: 'center center',
-                    }}
-                  />
-                ) : (
-                  <p className="py-12 text-xs text-slate-500">Preparing A4 preview...</p>
-                )}
-              </div>
-            </div>
-
-            <div className="flex flex-col">
-              <p className="mb-2 text-center text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Print-Ready A4 PDF (Exact Print Output)
-              </p>
-              {finalPdfUrl ? (
-                <iframe
-                  src={finalPdfUrl}
-                  title="Final Print-Ready PDF"
-                  className="h-[445px] w-full rounded-xl border border-slate-300 bg-white"
-                />
-              ) : (
-                <div className="flex h-[445px] items-center justify-center rounded-xl border border-slate-200 bg-slate-100 text-xs text-slate-500">
-                  Building print-ready A4 PDF preview...
-                </div>
-              )}
-            </div>
-          </div>
         </div>
       )}
     </Card>

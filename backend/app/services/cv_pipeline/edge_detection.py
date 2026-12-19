@@ -89,17 +89,22 @@ def detect_document_edges(bgr: np.ndarray, work_max_dim: int = 560) -> EdgeDetec
         work = bgr.copy()
 
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    # Bilateral smoothing preserves sharp paper boundaries while suppressing texture & low-light grain
+    denoised = cv2.bilateralFilter(gray, d=5, sigmaColor=35, sigmaSpace=35)
+    blurred = cv2.GaussianBlur(denoised, (5, 5), 0)
 
     # Gradient magnitude for geometric edge-support verification
     gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
     grad_mag = cv2.magnitude(gx, gy)
 
-    # Standard Canny + tight/medium morphological closing
+    # Standard Canny + tight/medium morphological closing (also include CLAHE edges for low-contrast paper)
+    clahe_gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(blurred)
     canny_auto = _auto_canny(blurred, sigma=0.33)
     canny_wide = cv2.Canny(blurred, 35, 115)
+    canny_clahe = _auto_canny(clahe_gray, sigma=0.30)
     canny_edges = cv2.bitwise_or(canny_auto, canny_wide)
+    canny_edges = cv2.bitwise_or(canny_edges, canny_clahe)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
     morph_closed = cv2.morphologyEx(canny_edges, cv2.MORPH_CLOSE, kernel)

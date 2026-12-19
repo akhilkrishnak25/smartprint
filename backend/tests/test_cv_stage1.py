@@ -238,14 +238,27 @@ def test_stage1_api_workflow_end_to_end(client):
     job_id = job["id"]
     page_id = job["pages"][0]["id"]
 
-    # Step 1: Fetch CV state (auto edge + corner + crop + quality)
+    # Step 1: Fetch CV state (non-destructive analysis only by default; Option 1 Original active)
     cv_resp = client.get(f"/api/cv/jobs/{job_id}", headers=headers)
     assert cv_resp.status_code == 200, cv_resp.text
     cv_data = cv_resp.json()
     p0 = cv_data["state"]["pages"][0]
-    assert p0["edge_detected"] is True
-    assert p0["cropped"] is True
+    assert p0["processing_mode"] == "original"
+    assert p0["cropped"] is False
+    assert p0["enhancement"]["mode"] == "original"
     assert "quality" in p0
+
+    # User explicitly opts into auto edge + corner + crop + A4 fit (enhancement stays off!)
+    opt_crop = client.post(
+        f"/api/cv/jobs/{job_id}/pages/{page_id}/crop",
+        headers=headers,
+        json={"auto": True, "paper_size": "A4"},
+    )
+    assert opt_crop.status_code == 200, opt_crop.text
+    p0_cropped = opt_crop.json()["state"]["pages"][0]
+    assert p0_cropped["edge_detected"] is True
+    assert p0_cropped["cropped"] is True
+    assert p0_cropped["enhancement"]["mode"] == "original"
 
     # Check visual assets exist (including full 2480x3508 300 DPI A4 raster)
     for kind in ("raw", "corners", "edges", "cropped", "enhanced", "a4", "original"):
@@ -382,7 +395,25 @@ def test_tilted_blue_tinted_wooden_table_a4_scan_removes_cast_and_white_bars(cli
     job_id = job["id"]
     page_id = job["pages"][0]["id"]
 
-    cv_res = client.get(f"/api/cv/jobs/{job_id}", headers=headers)
+    # Step 1: Initial inspection preserves original (no automatic AI processing)
+    init_res = client.get(f"/api/cv/jobs/{job_id}", headers=headers)
+    assert init_res.status_code == 200
+    assert init_res.json()["state"]["pages"][0]["processing_mode"] == "original"
+
+    # Step 2: User explicitly enables auto crop + perspective + A4 + color_enhanced
+    cv_res = client.post(
+        f"/api/cv/jobs/{job_id}/pages/{page_id}/process",
+        headers=headers,
+        json={
+            "processing_mode": "ai",
+            "edge_detection": True,
+            "auto_crop": True,
+            "perspective_correction": True,
+            "paper_size": "A4",
+            "enhancement_enabled": True,
+            "enhancement": {"enabled": True, "mode": "color_enhanced"},
+        },
+    )
     assert cv_res.status_code == 200
     p0 = cv_res.json()["state"]["pages"][0]
     assert p0["edge_detected"] is True

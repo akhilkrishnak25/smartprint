@@ -228,7 +228,7 @@ async def process_staged_files_into_job(
         total_pages=page_count,
         selected_pages_count=page_count,
         selected_pages_json=list(range(1, page_count + 1)),
-        use_adjusted_version=True,
+        use_adjusted_version=False,
         paper_size="A4",
         color_mode="bw",
         print_side="single",

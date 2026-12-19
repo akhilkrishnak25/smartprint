@@ -240,7 +240,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
           </div>
         </div>
 
-        {/* Original vs Alignment-Adjusted Toggle */}
+        {/* Original vs Processed Toggle */}
         <div className="flex w-full rounded-xl bg-slate-100 p-1 sm:w-auto">
           <button
             type="button"
@@ -257,11 +257,11 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Original
+            Original (Default)
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !job.has_alignment_changes}
             onClick={() =>
               void syncPages(
                 orderedPages.filter((p) => p.is_selected).map((p) => p.id),
@@ -269,20 +269,20 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
               )
             }
             className={`flex-1 rounded-lg px-3.5 py-2 text-xs font-bold transition sm:flex-none ${
-              job.use_adjusted_version
+              job.use_adjusted_version && job.has_alignment_changes
                 ? 'bg-blue-600 text-white shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
+                : 'text-slate-500 hover:text-slate-900 disabled:opacity-45 disabled:cursor-not-allowed'
             }`}
           >
-            Aligned Preview
+            AI Processed
           </button>
         </div>
       </Card>
 
       {job.has_alignment_changes && job.use_adjusted_version && (
         <ToastBanner
-          type="warning"
-          message="Geometry/orientation was adjusted for cleaner alignment. Text, names, ID numbers, QR codes, and signatures are preserved unchanged. Switch to Original anytime."
+          type="info"
+          message="Using your approved AI-processed document for printing. Click 'Original (Default)' or 'Use Original' anytime to revert."
         />
       )}
 

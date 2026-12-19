@@ -181,6 +181,25 @@ def estimate_skew_angle(bgr: np.ndarray) -> float:
     return round(med, 2)
 
 
+def apply_bounding_box_crop(
+    bgr: np.ndarray,
+    corners_px: Iterable[Iterable[float]],
+) -> np.ndarray:
+    """
+    Crop to the axis-aligned bounding box of the validated 4 corners without
+    applying perspective warping. Preserves original pixel geometry and edges.
+    """
+    h, w = bgr.shape[:2]
+    quad = order_corners(list(corners_px))
+    x0 = max(0, min(w - 1, int(math.floor(float(np.min(quad[:, 0]))))))
+    y0 = max(0, min(h - 1, int(math.floor(float(np.min(quad[:, 1]))))))
+    x1 = max(x0 + 1, min(w, int(math.ceil(float(np.max(quad[:, 0])))) + 1))
+    y1 = max(y0 + 1, min(h, int(math.ceil(float(np.max(quad[:, 1])))) + 1))
+    if (x1 - x0) >= int(w * 0.985) and (y1 - y0) >= int(h * 0.985):
+        return bgr.copy()
+    return bgr[y0:y1, x0:x1].copy()
+
+
 def apply_perspective_correction(
     bgr: np.ndarray,
     corners_px: Iterable[Iterable[float]],

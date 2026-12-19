@@ -226,6 +226,41 @@ export type CvEnhancementMode =
   | 'grayscale'
   | 'black_white';
 
+export type DocumentCategory =
+  | 'normal_photo'
+  | 'paper_document_photo'
+  | 'scanned_document'
+  | 'screenshot'
+  | 'well_defined_pdf'
+  | 'scanned_pdf';
+
+export type PaperTargetSize =
+  | 'original'
+  | 'A4'
+  | 'A3'
+  | 'A5'
+  | 'Letter'
+  | 'Legal'
+  | 'custom';
+
+export interface CvClassification {
+  document_type: DocumentCategory;
+  label: string;
+  confidence: number;
+  recommended_mode: 'original' | 'ai';
+  description: string;
+  is_digital_pdf?: boolean;
+  hints?: string[];
+}
+
+export interface CvProcessingOptions {
+  edge_detection: boolean;
+  auto_crop: boolean;
+  perspective_correction: boolean;
+  manual_crop: boolean;
+  enhancement_enabled: boolean;
+}
+
 export interface CvQualityReport {
   blur_variance: number;
   is_blurry: boolean;
@@ -262,6 +297,12 @@ export interface CvPageState {
   page_id: number;
   page_number: number;
   source_type: 'image' | 'scanned_pdf' | 'digital_pdf';
+  processing_mode?: 'original' | 'ai';
+  classification?: CvClassification;
+  options?: CvProcessingOptions;
+  paper_size?: PaperTargetSize;
+  custom_width_mm?: number | null;
+  custom_height_mm?: number | null;
   edge_detected: boolean;
   confidence: number;
   method: string;
@@ -274,10 +315,14 @@ export interface CvPageState {
   rotation_deg?: number;
   a4_output?: CvA4OutputMeta | null;
   enhancement: {
+    enabled?: boolean;
     mode: CvEnhancementMode;
     brightness: number;
     contrast: number;
+    sharpness?: number;
     denoise: boolean;
+    grayscale?: boolean;
+    document_clarity?: boolean;
     clahe: boolean;
     sharpen: boolean;
     normalize_background: boolean;
@@ -324,6 +369,7 @@ export interface DocResPageMeta {
 export interface CvJobState {
   job_id: string;
   stage: string;
+  processing_mode?: 'original' | 'ai';
   processing_time_ms: number;
   pages: CvPageState[];
 }
