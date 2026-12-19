@@ -62,14 +62,13 @@ def assess_document_quality(
             warnings=[],
         )
 
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-
-    # Normalize to consistent working scale for scale-invariant blur measurement
+    # Resize BEFORE BGR->GRAY so 12MP images don't convert full array unnecessarily
     if longest > 1000:
         s = 1000.0 / float(longest)
-        gray_probe = cv2.resize(gray, (max(32, int(round(w * s))), max(32, int(round(h * s)))), interpolation=cv2.INTER_AREA)
+        bgr_probe = cv2.resize(bgr, (max(32, int(round(w * s))), max(32, int(round(h * s)))), interpolation=cv2.INTER_AREA)
+        gray_probe = cv2.cvtColor(bgr_probe, cv2.COLOR_BGR2GRAY)
     else:
-        gray_probe = gray
+        gray_probe = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
     blur_var = float(cv2.Laplacian(gray_probe, cv2.CV_64F).var())
     is_blurry = blur_var < 65.0

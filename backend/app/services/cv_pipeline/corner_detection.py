@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
+from app.services.cv_pipeline.cache import compute_image_fingerprint, cv_corner_cache
 from app.services.cv_pipeline.edge_detection import EdgeDetectionMaps, detect_document_edges
 from app.services.cv_pipeline.perspective_correction import order_corners
 
@@ -441,7 +442,14 @@ def detect_document_corners(
     """
     Identify validated four corners of a photographed paper sheet.
     Returns normalized [0..1] coordinates plus pixel coordinates in the original image.
+    Cached by image fingerprint so classification, edge preview, and auto-crop never
+    repeat contour/Hough detection on the same image.
     """
+    fp = compute_image_fingerprint(bgr)
+    cached = cv_corner_cache.get((fp,))
+    if cached is not None:
+        return cached
+
     orig_h, orig_w = bgr.shape[:2]
     if maps is None:
         maps = detect_document_edges(bgr)
@@ -522,7 +530,7 @@ def detect_document_corners(
 
     if white_canvas and (best is None or best[0] < 0.72):
         # Clean white digital/flatbed image: full canvas is already the page
-        return CornerDetectionResult(
+        res = CornerDetectionResult(
             detected=True,
             confidence=0.88,
             corners_norm=fallback_norm,
@@ -534,10 +542,12 @@ def detect_document_corners(
             candidates_evaluated=evaluated,
             notes=["Clean border detected; full page preserved without destructive cropping."],
         )
+        cv_corner_cache.put((fp,), res)
+        return res
 
     if best is None or best[0] < 0.54:
         conf = round(best[0], 3) if best else 0.0
-        return CornerDetectionResult(
+        res = CornerDetectionResult(
             detected=False,
             confidence=conf,
             corners_norm=fallback_norm if best is None else [
@@ -557,6 +567,8 @@ def detect_document_corners(
             candidates_evaluated=evaluated,
             notes=["Automatic crop withheld to prevent cutting content."],
         )
+        cv_corner_cache.put((fp,), res)
+        return res
 
     score, quad_work, area_ratio, method = best
     raw_px = np.array(
@@ -565,7 +577,13 @@ def detect_document_corners(
     )
     raw_px[:, 0] = np.clip(raw_px[:, 0], 0.0, float(orig_w - 1))
     raw_px[:, 1] = np.clip(raw_px[:, 1], 0.0, float(orig_h - 1))
-    refined_px = _refine_quad_edges_subpixel(bgr, raw_px)
+    # Run sub-pixel edge refinement on <=1400px working copy to keep 4K images fast
+    if max(orig_h, orig_w) > 1400:
+        ref_scale = 1400.0 / float(max(orig_h, orig_w))
+        ref_bgr = cv2.resize(bgr, (int(round(orig_w * ref_scale)), int(round(orig_h * ref_scale))), interpolation=cv2.INTER_AREA)
+        refined_px = _refine_quad_edges_subpixel(ref_bgr, raw_px * ref_scale) / ref_scale
+    else:
+        refined_px = _refine_quad_edges_subpixel(bgr, raw_px)
 
     norm = [
         [
@@ -582,7 +600,7 @@ def detect_document_corners(
         for pt in refined_px
     ]
 
-    return CornerDetectionResult(
+    res = CornerDetectionResult(
         detected=True,
         confidence=round(score, 3),
         corners_norm=norm,
@@ -594,3 +612,5 @@ def detect_document_corners(
         candidates_evaluated=evaluated,
         notes=[f"Detected valid 4-corner sheet via {method} ({round(score * 100)}% confidence)."],
     )
+    cv_corner_cache.put((fp,), res)
+    return res

@@ -328,6 +328,7 @@ export interface CvPageState {
     normalize_background: boolean;
   };
   differs_from_original: boolean;
+  preview_stale?: boolean;
   selected_output?: 'original' | 'opencv' | 'docres';
   docres?: DocResPageMeta | null;
   quality: CvQualityReport;

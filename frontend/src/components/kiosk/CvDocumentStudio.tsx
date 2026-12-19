@@ -43,6 +43,7 @@ interface CvDocumentStudioProps {
   sessionId: string;
   job: PrintJob;
   activePage: PrintJobPage | undefined;
+  activeOriginalUrl?: string;
   cvState: CvJobState | null;
   activeCvPage: CvPageState | null;
   cvRevision: number;
@@ -82,6 +83,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
   sessionId,
   job,
   activePage,
+  activeOriginalUrl,
   cvState,
   activeCvPage,
   cvRevision,
@@ -190,50 +192,79 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
 
   const cvReady = Boolean(cvState);
   const activePageId = activePage?.id;
+  const processAbortRef = useRef<AbortController | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
 
-  // Load original & processed preview images when page or revision changes
   useEffect(() => {
-    if (!activePageId || !cvReady) return;
+    return () => {
+      processAbortRef.current?.abort();
+      if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
+    };
+  }, []);
+
+  // Load/reuse untouched original preview ONCE per page (never re-fetch on cvRevision)
+  useEffect(() => {
+    if (!activePageId) return;
+    if (activeOriginalUrl) {
+      setRawUrl(activeOriginalUrl);
+      return;
+    }
+    const controller = new AbortController();
     let cancelled = false;
-    const urls: string[] = [];
-
-    async function loadAssets() {
-      try {
-        const useProcessed = Boolean(activeCvPage?.differs_from_original);
-        const targetKind =
-          activeCvPage?.selected_output === 'docres'
-            ? 'docres'
-            : activeCvPage?.paper_size && activeCvPage.paper_size !== 'original'
-              ? 'fitted'
-              : 'enhanced';
-
-        const [rUrl, pUrl] = await Promise.all([
-          fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, 'raw'),
-          useProcessed
-            ? fetchCvPageImageBlobUrl(sessionId, job.id, activePageId!, targetKind)
-            : Promise.resolve(null),
-        ]);
+    let created: string | null = null;
+    fetchCvPageImageBlobUrl(sessionId, job.id, activePageId, 'raw', { signal: controller.signal })
+      .then((u) => {
         if (cancelled) {
-          if (rUrl) URL.revokeObjectURL(rUrl);
-          if (pUrl) URL.revokeObjectURL(pUrl);
+          URL.revokeObjectURL(u);
           return;
         }
-        if (rUrl) urls.push(rUrl);
-        if (pUrl) urls.push(pUrl);
-        setRawUrl(rUrl);
-        setProcessedUrl(pUrl || rUrl);
-      } catch {
-        // ignore transient asset load error
-      }
-    }
-
-    void loadAssets();
+        created = u;
+        setRawUrl(u);
+      })
+      .catch(() => null);
     return () => {
       cancelled = true;
-      urls.forEach((u) => URL.revokeObjectURL(u));
+      controller.abort();
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [sessionId, job.id, activePageId, activeOriginalUrl]);
+
+  // Load processed preview ONLY when the page differs from original; otherwise reuse rawUrl
+  useEffect(() => {
+    if (!activePageId || !cvReady) return;
+    const useProcessed = Boolean(activeCvPage?.differs_from_original);
+    if (!useProcessed) {
+      setProcessedUrl(rawUrl);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    let created: string | null = null;
+    const targetKind =
+      activeCvPage?.selected_output === 'docres'
+        ? 'docres'
+        : activeCvPage?.paper_size && activeCvPage.paper_size !== 'original' && !activeCvPage?.preview_stale
+          ? 'fitted'
+          : 'enhanced';
+
+    fetchCvPageImageBlobUrl(sessionId, job.id, activePageId, targetKind, { signal: controller.signal })
+      .then((pUrl) => {
+        if (cancelled) {
+          URL.revokeObjectURL(pUrl);
+          return;
+        }
+        created = pUrl;
+        setProcessedUrl(pUrl);
+      })
+      .catch(() => null);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (created) URL.revokeObjectURL(created);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, job.id, activePageId, cvReady, cvRevision]);
+  }, [sessionId, job.id, activePageId, cvReady, cvRevision, rawUrl]);
 
   // Lazy load Canny edges overlay when toggled on
   useEffect(() => {
@@ -312,18 +343,54 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
     note?: string,
   ) => {
     if (!activePage) return;
-    setBusy(true);
+    processAbortRef.current?.abort();
+    const controller = new AbortController();
+    processAbortRef.current = controller;
+
+    if (!payload.preview_only) setBusy(true);
     setErrorMsg(null);
     setStatusNote(null);
     try {
-      const res = await processCvPage(sessionId, job.id, activePage.id, payload);
-      onUpdated(res.job, res.state);
-      if (note) setStatusNote(note);
+      const res = await processCvPage(sessionId, job.id, activePage.id, payload, controller.signal);
+      if (processAbortRef.current === controller) {
+        onUpdated(res.job, res.state);
+        if (note) setStatusNote(note);
+      }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setErrorMsg(err instanceof Error ? err.message : 'Processing failed.');
     } finally {
-      setBusy(false);
+      if (processAbortRef.current === controller) {
+        setBusy(false);
+      }
     }
+  };
+
+  const schedulePreviewUpdate = (payload: Parameters<typeof processCvPage>[3], delayMs: number = 160) => {
+    if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      void runProcessUpdate({ ...payload, preview_only: true });
+    }, delayMs);
+  };
+
+  const handleProceedToPrint = async () => {
+    const hasStale = Boolean(cvState?.pages?.some((p) => p.preview_stale));
+    if (modeChoice === 'ai' && hasStale) {
+      setBusy(true);
+      setErrorMsg(null);
+      try {
+        const res = await applyCvJob(sessionId, job.id);
+        onUpdated(res.job, res.state);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to finalize high-resolution print output.');
+        setBusy(false);
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+    onContinueToPrint();
   };
 
   const handleSelectOriginalMode = async () => {
@@ -673,7 +740,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
             size="sm"
             variant="primary"
             disabled={busy || job.selected_pages_count === 0}
-            onClick={onContinueToPrint}
+            onClick={() => void handleProceedToPrint()}
           >
             <Printer className="h-3.5 w-3.5" />
             <span>Continue to Print →</span>
@@ -754,7 +821,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
               <Eye className="h-3.5 w-3.5" />
               <span>{showFinalPdf ? 'Hide Print PDF' : 'Inspect Print PDF'}</span>
             </Button>
-            <Button size="sm" variant="primary" onClick={onContinueToPrint}>
+            <Button size="sm" variant="primary" onClick={() => void handleProceedToPrint()}>
               <Printer className="h-3.5 w-3.5" />
               <span>Proceed to Print →</span>
             </Button>
@@ -967,8 +1034,28 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                       <div
                         ref={cornerStageRef}
                         onPointerMove={(e) => draggingIdx !== null && updateCornerFromPointer(e.clientX, e.clientY)}
-                        onPointerUp={() => setDraggingIdx(null)}
-                        onPointerLeave={() => setDraggingIdx(null)}
+                        onPointerUp={() => {
+                          if (draggingIdx !== null) {
+                            setDraggingIdx(null);
+                            if (manualCropOn) {
+                              schedulePreviewUpdate(
+                                {
+                                  processing_mode: 'ai',
+                                  manual_crop: true,
+                                  auto_crop: false,
+                                  perspective_correction: perspectiveOn,
+                                  corners_norm: draftCorners,
+                                  paper_size: paperSize,
+                                  enhancement_enabled: enhancementOn,
+                                },
+                                180,
+                              );
+                            }
+                          }
+                        }}
+                        onPointerLeave={() => {
+                          if (draggingIdx !== null) setDraggingIdx(null);
+                        }}
                         className="relative inline-block touch-none select-none overflow-hidden rounded-lg"
                       >
                         <img
@@ -1160,7 +1247,24 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                         max={60}
                         step={5}
                         value={brightness}
-                        onChange={(e) => setBrightness(Number(e.target.value))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setBrightness(v);
+                          schedulePreviewUpdate({
+                            processing_mode: 'ai',
+                            enhancement_enabled: true,
+                            enhancement: {
+                              enabled: true,
+                              mode: enhMode,
+                              brightness: v,
+                              contrast,
+                              sharpness,
+                              denoise,
+                              grayscale,
+                              document_clarity: documentClarity,
+                            },
+                          });
+                        }}
                         className="w-full accent-indigo-600"
                       />
                     </div>
@@ -1177,7 +1281,24 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                         max={1.8}
                         step={0.05}
                         value={contrast}
-                        onChange={(e) => setContrast(Number(e.target.value))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setContrast(v);
+                          schedulePreviewUpdate({
+                            processing_mode: 'ai',
+                            enhancement_enabled: true,
+                            enhancement: {
+                              enabled: true,
+                              mode: enhMode,
+                              brightness,
+                              contrast: v,
+                              sharpness,
+                              denoise,
+                              grayscale,
+                              document_clarity: documentClarity,
+                            },
+                          });
+                        }}
                         className="w-full accent-indigo-600"
                       />
                     </div>
@@ -1194,7 +1315,24 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                         max={1.5}
                         step={0.1}
                         value={sharpness}
-                        onChange={(e) => setSharpness(Number(e.target.value))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setSharpness(v);
+                          schedulePreviewUpdate({
+                            processing_mode: 'ai',
+                            enhancement_enabled: true,
+                            enhancement: {
+                              enabled: true,
+                              mode: enhMode,
+                              brightness,
+                              contrast,
+                              sharpness: v,
+                              denoise,
+                              grayscale,
+                              document_clarity: documentClarity,
+                            },
+                          });
+                        }}
                         className="w-full accent-indigo-600"
                       />
                     </div>
@@ -1371,7 +1509,7 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
             size="sm"
             variant="primary"
             disabled={busy || job.selected_pages_count === 0}
-            onClick={onContinueToPrint}
+            onClick={() => void handleProceedToPrint()}
           >
             <Printer className="h-3.5 w-3.5" />
             <span>Continue to Print →</span>

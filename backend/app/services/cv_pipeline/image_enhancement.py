@@ -65,15 +65,18 @@ def _white_balance_paper(bgr: np.ndarray) -> np.ndarray:
     Neutralize cool blue or warm yellow lighting casts on paper using bright,
     low-saturation paper-background pixels while preserving logos, photos, and ink.
     """
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    h, w = bgr.shape[:2]
+    step = max(1, min(h, w) // 360)
+    probe = bgr[::step, ::step]
+    hsv = cv2.cvtColor(probe, cv2.COLOR_BGR2HSV)
     gray = hsv[:, :, 2]
     sat = hsv[:, :, 1]
     bright_thresh = max(105.0, float(np.percentile(gray, 60)))
     paper_mask = (gray >= bright_thresh) & (sat <= 85)
-    if int(np.count_nonzero(paper_mask)) < 80:
+    if int(np.count_nonzero(paper_mask)) < 40:
         paper_mask = gray >= bright_thresh
 
-    pixels = bgr[paper_mask]
+    pixels = probe[paper_mask]
     if pixels.size < 30:
         return bgr
 
@@ -81,43 +84,78 @@ def _white_balance_paper(bgr: np.ndarray) -> np.ndarray:
     med = np.maximum(med, 24.0)
     target = float(min(248.0, max(med[0], med[1], med[2]) * 1.02))
     gains = np.clip(target / med, 0.75, 1.38)
-    balanced = np.clip(bgr.astype(np.float32) * gains[None, None, :], 0, 255).astype(np.uint8)
-    return balanced
+    # Use a 256-entry 3-channel LUT: zero float32 full-image allocations (~10x faster & O(1) memory)
+    lut = np.empty((256, 1, 3), dtype=np.uint8)
+    vals = np.arange(256, dtype=np.float32)
+    for c in range(3):
+        lut[:, 0, c] = np.clip(vals * gains[c], 0, 255).astype(np.uint8)
+    return cv2.LUT(bgr, lut)
 
 
 def _normalize_paper_lighting(bgr: np.ndarray, strength: float = 0.78) -> np.ndarray:
     """
-    Lift uneven shadows AND local color casts across the sheet by dividing each channel
-    by a dilated-and-blurred local paper illumination surface, while keeping logos,
-    stamps, diagrams, and dark text crisp.
+    Lift uneven shadows AND local color casts across the sheet by estimating the
+    smooth illumination field on a downscaled copy and blending in-place channel-wise
+    to avoid multi-hundred-MB float32 allocations on 12MP+ photos.
     """
     h, w = bgr.shape[:2]
-    k = max(25, (min(h, w) // 7) | 1)
-    dilated = cv2.dilate(bgr, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
-    bg = cv2.GaussianBlur(dilated, (k, k), 0).astype(np.float32)
-    bg = np.maximum(bg, 18.0)
-    norm_bgr = np.clip((bgr.astype(np.float32) / bg) * 252.0, 0, 255)
-    blended = np.clip((1.0 - strength) * bgr.astype(np.float32) + strength * norm_bgr, 0, 255).astype(np.uint8)
-    return blended
+    max_dim = max(h, w)
+    if max_dim > 512:
+        s = 512.0 / float(max_dim)
+        small = cv2.resize(bgr, (max(32, int(round(w * s))), max(32, int(round(h * s)))), interpolation=cv2.INTER_AREA)
+    else:
+        small = bgr
+
+    sh, sw = small.shape[:2]
+    k_dil = max(5, (min(sh, sw) // 45) | 1)
+    k_blur = max(15, (min(sh, sw) // 7) | 1)
+    dilated = cv2.dilate(small, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil)))
+    bg_small = cv2.GaussianBlur(dilated, (k_blur, k_blur), 0)
+    bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    # Process channel-by-channel in-place so peak float32 temp buffer is 1/3rd size
+    out = np.empty_like(bgr)
+    inv_strength = 1.0 - strength
+    for c in range(3):
+        ch_f = bgr[:, :, c].astype(np.float32)
+        bg_c = np.maximum(bg[:, :, c].astype(np.float32), 18.0)
+        norm_c = (ch_f / bg_c) * 252.0
+        np.clip(norm_c, 0, 255, out=norm_c)
+        norm_c *= strength
+        norm_c += inv_strength * ch_f
+        np.clip(norm_c, 0, 255, out=norm_c)
+        out[:, :, c] = norm_c.astype(np.uint8)
+    return out
+
+
+def _apply_clahe_and_contrast_lab(
+    bgr: np.ndarray,
+    *,
+    use_clahe: bool,
+    clip_limit: float = 1.4,
+    stretch_strength: float = 0.85,
+) -> np.ndarray:
+    """Single BGR<->LAB pass combining optional CLAHE + LUT luminance contrast stretch."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    if use_clahe:
+        l_ch = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8)).apply(l_ch)
+    if stretch_strength > 0.0:
+        h, w = l_ch.shape
+        step = max(1, min(h, w) // 400)
+        p2, p70 = np.percentile(l_ch[::step, ::step], [2.0, 70.0])
+        if p70 - p2 >= 12.0:
+            low = min(float(p2), 110.0)
+            high = max(float(p70), low + 28.0)
+            lut_vals = np.arange(256, dtype=np.float32)
+            stretched = np.clip(((lut_vals - low) / (high - low)) * 246.0 + 7.0, 0, 255)
+            l_lut = np.clip((1.0 - stretch_strength) * lut_vals + stretch_strength * stretched, 0, 255).astype(np.uint8)
+            l_ch = cv2.LUT(l_ch, l_lut)
+    return cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
 
 
 def _stretch_document_contrast(bgr: np.ndarray, strength: float = 0.85) -> np.ndarray:
-    """
-    Anchor dark ink black point and bright paper white point in luminance
-    so faded or low-contrast small text becomes crisp and paper background
-    reaches clean natural white without clipping photos or logos.
-    """
-    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
-    l_ch, a_ch, b_ch = cv2.split(lab)
-    p2, p70 = np.percentile(l_ch, [2.0, 70.0])
-    if p70 - p2 < 12.0:
-        return bgr
-    low = min(float(p2), 110.0)
-    high = max(float(p70), low + 28.0)
-    l_f = l_ch.astype(np.float32)
-    stretched = np.clip(((l_f - low) / (high - low)) * 246.0 + 7.0, 0, 255)
-    l_out = np.clip((1.0 - strength) * l_f + strength * stretched, 0, 255).astype(np.uint8)
-    return cv2.cvtColor(cv2.merge((l_out, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+    return _apply_clahe_and_contrast_lab(bgr, use_clahe=False, stretch_strength=strength)
 
 
 def _reduce_noise(bgr: np.ndarray) -> np.ndarray:
@@ -155,8 +193,7 @@ def enhance_document_image(bgr: np.ndarray, options: EnhancementOptions) -> np.n
         if options.document_clarity:
             out = _white_balance_paper(out)
             out = _normalize_paper_lighting(out, strength=0.72)
-            out = _apply_clahe_lab(out, clip_limit=1.4)
-            out = _stretch_document_contrast(out, strength=0.78)
+            out = _apply_clahe_and_contrast_lab(out, use_clahe=True, clip_limit=1.4, stretch_strength=0.78)
         else:
             if options.normalize_background is True:
                 out = _white_balance_paper(out)
@@ -181,9 +218,7 @@ def enhance_document_image(bgr: np.ndarray, options: EnhancementOptions) -> np.n
         out = _white_balance_paper(out)
         if use_bg:
             out = _normalize_paper_lighting(out, strength=0.78)
-        if use_clahe:
-            out = _apply_clahe_lab(out, clip_limit=1.4)
-        out = _stretch_document_contrast(out, strength=0.85)
+        out = _apply_clahe_and_contrast_lab(out, use_clahe=use_clahe, clip_limit=1.4, stretch_strength=0.85)
         if options.grayscale:
             out = cv2.cvtColor(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
         out = _apply_brightness_contrast(out, options.brightness, options.contrast)

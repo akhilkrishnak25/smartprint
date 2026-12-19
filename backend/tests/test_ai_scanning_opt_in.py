@@ -434,3 +434,67 @@ def test_case_12_13_print_original_pdf_and_print_processed_image_workflows(clien
     pr2 = client.post(f"/api/jobs/{img_job_id}/submit-print", headers=hdr)
     assert pr2.status_code == 200
     assert pr2.json()["status"] == "completed"
+
+
+def test_two_stage_preview_only_then_full_res_apply_and_lazy_multipage_pdf(client):
+    """
+    Verify two-stage preview pipeline:
+    - Stage 1 (`preview_only=True`) updates live preview fast and sets `preview_stale=True`.
+    - `POST /api/cv/jobs/{id}/apply` promotes stale pages to full resolution (`preview_stale=False`)
+      so print output never uses low-res preview.
+    - Multi-page PDF initializes page 1 eagerly and lazily initializes pages 2..N on demand.
+    """
+    sess = client.post("/api/kiosk/session", json={"source_mode": "mobile"}).json()["session_id"]
+    hdr = {"X-Kiosk-Session": sess}
+
+    photo = _make_synthetic_photo(quad_norm=[[0.15, 0.12], [0.85, 0.12], [0.85, 0.88], [0.15, 0.88]])
+    up = client.post(
+        "/api/documents/upload",
+        headers=hdr,
+        files={"files": ("two_stage.jpg", _jpeg_bytes(photo), "image/jpeg")},
+    ).json()
+    jid, pid = up["id"], up["pages"][0]["id"]
+
+    # Stage 1 live preview
+    p1 = client.post(
+        f"/api/cv/jobs/{jid}/pages/{pid}/process",
+        headers=hdr,
+        json={
+            "processing_mode": "ai",
+            "edge_detection": True,
+            "auto_crop": True,
+            "perspective_correction": True,
+            "preview_only": True,
+        },
+    )
+    assert p1.status_code == 200
+    assert p1.json()["state"]["pages"][0]["preview_stale"] is True
+    assert p1.json()["state"]["pages"][0]["cropped"] is True
+
+    # Apply promotes to full-resolution Stage 2
+    app_res = client.post(f"/api/cv/jobs/{jid}/apply", headers=hdr)
+    assert app_res.status_code == 200
+    assert app_res.json()["state"]["pages"][0]["preview_stale"] is False
+    assert app_res.json()["job"]["use_adjusted_version"] is True
+
+    # Multi-page PDF lazy initialization check
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=A4)
+    for i in range(4):
+        c.drawString(60, 780, f"Lazy PDF Page {i+1}")
+        c.showPage()
+    c.save()
+    up_pdf = client.post(
+        "/api/documents/upload",
+        headers=hdr,
+        files={"files": ("lazy4.pdf", buf.getvalue(), "application/pdf")},
+    ).json()
+    cv_pdf = client.get(f"/api/cv/jobs/{up_pdf['id']}", headers=hdr).json()
+    pages_state = cv_pdf["state"]["pages"]
+    assert pages_state[0]["lazy_initialized"] is True
+    assert pages_state[1]["lazy_initialized"] is False
+    # Accessing page 3 image initializes page 3 on demand
+    p3_id = up_pdf["pages"][2]["id"]
+    img3 = client.get(f"/api/cv/jobs/{up_pdf['id']}/pages/{p3_id}/image?kind=original&display=true", headers=hdr)
+    assert img3.status_code == 200
+

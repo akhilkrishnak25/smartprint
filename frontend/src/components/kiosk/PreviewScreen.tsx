@@ -71,16 +71,14 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, job.id]);
 
+  // Load page previews immediately (never re-fetch all pages when studio edits active page)
   useEffect(() => {
-    if (version === 'adjusted' && cvLoading) return;
+    const controller = new AbortController();
     let cancelled = false;
     const created: string[] = [];
 
     async function loadImages() {
       const nextMap: Record<string, string> = {};
-      const versionsToLoad: Array<'adjusted' | 'original'> = [version];
-
-      // Prioritize active page first, then fetch remaining pages concurrently in small batches
       const activeId = orderedPages[Math.min(activeIndex, Math.max(0, orderedPages.length - 1))]?.id;
       const prioritized = [
         ...orderedPages.filter((p) => p.id === activeId),
@@ -88,9 +86,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
       ];
       const tasks: Array<{ pageId: number; v: 'adjusted' | 'original' }> = [];
       for (const page of prioritized) {
-        for (const v of versionsToLoad) {
-          tasks.push({ pageId: page.id, v });
-        }
+        tasks.push({ pageId: page.id, v: version });
       }
 
       const BATCH_SIZE = 4;
@@ -100,7 +96,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
         await Promise.all(
           batch.map(async ({ pageId, v }) => {
             try {
-              const url = await fetchProtectedImageBlobUrl(sessionId, job.id, pageId, v);
+              const url = await fetchProtectedImageBlobUrl(sessionId, job.id, pageId, v, controller.signal);
               if (cancelled) {
                 URL.revokeObjectURL(url);
                 return;
@@ -108,7 +104,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
               created.push(url);
               nextMap[`${pageId}_${v}`] = url;
             } catch {
-              // ignore transient failure
+              // ignore aborted/transient failure
             }
           }),
         );
@@ -118,23 +114,45 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
       }
 
       if (!cancelled) {
-        setPreviewUrls((prev) => {
-          const nextValues = new Set(Object.values(nextMap));
-          Object.values(prev).forEach((u) => {
-            if (!nextValues.has(u)) URL.revokeObjectURL(u);
-          });
-          return { ...nextMap };
-        });
+        setPreviewUrls((prev) => ({ ...prev, ...nextMap }));
       }
     }
 
     void loadImages();
     return () => {
       cancelled = true;
+      controller.abort();
       created.forEach((u) => URL.revokeObjectURL(u));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, job.id, version, job.pages.length, cvRevision, cvLoading]);
+  }, [sessionId, job.id, version, job.pages.length]);
+
+  // When AI studio edits the active page, refresh ONLY that page's adjusted preview URL
+  useEffect(() => {
+    if (cvRevision === 0 || version !== 'adjusted' || !activePage?.id) return;
+    const pageId = activePage.id;
+    const controller = new AbortController();
+    let cancelled = false;
+
+    fetchProtectedImageBlobUrl(sessionId, job.id, pageId, 'adjusted', controller.signal)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        setPreviewUrls((prev) => {
+          const old = prev[`${pageId}_adjusted`];
+          if (old && old !== url) URL.revokeObjectURL(old);
+          return { ...prev, [`${pageId}_adjusted`]: url };
+        });
+      })
+      .catch(() => null);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [sessionId, job.id, activePage?.id, cvRevision, version]);
 
   const syncPages = async (
     selectedIds: number[],
@@ -290,6 +308,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
         sessionId={sessionId}
         job={job}
         activePage={activePage}
+        activeOriginalUrl={activePage ? previewUrls[`${activePage.id}_original`] : undefined}
         cvState={cvState}
         activeCvPage={activeCvPage}
         cvRevision={cvRevision}

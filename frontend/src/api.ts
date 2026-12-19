@@ -219,10 +219,11 @@ export async function fetchProtectedImageBlobUrl(
   jobId: string,
   pageId: number,
   version: 'adjusted' | 'original',
+  signal?: AbortSignal,
 ): Promise<string> {
   const res = await fetch(
     `/api/documents/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/preview?version=${version}&t=${Date.now()}`,
-    { headers: { 'X-Kiosk-Session': sessionId } },
+    { headers: { 'X-Kiosk-Session': sessionId }, signal },
   );
   if (!res.ok) await parseError(res);
   const blob = await res.blob();
@@ -337,12 +338,15 @@ export async function processCvPage(
       normalize_background?: boolean;
     };
     apply_to_print?: boolean;
+    preview_only?: boolean;
   },
+  signal?: AbortSignal,
 ): Promise<{ job: PrintJob; state: CvJobState }> {
   const res = await fetch(`/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/process`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Kiosk-Session': sessionId },
     body: JSON.stringify(payload),
+    signal,
   });
   if (!res.ok) await parseError(res);
   return res.json();
@@ -432,13 +436,13 @@ export async function fetchCvPageImageBlobUrl(
   jobId: string,
   pageId: number,
   kind: 'raw' | 'corners' | 'edges' | 'cropped' | 'enhanced' | 'opencv' | 'docres' | 'a4' | 'fitted' | 'original',
-  options?: { display?: boolean; download?: boolean },
+  options?: { display?: boolean; download?: boolean; signal?: AbortSignal },
 ): Promise<string> {
   const display = options?.display ?? true;
   const download = options?.download ?? false;
   const res = await fetch(
     `/api/cv/jobs/${encodeURIComponent(jobId)}/pages/${pageId}/image?kind=${kind}&display=${display ? 'true' : 'false'}&download=${download ? 'true' : 'false'}&t=${Date.now()}`,
-    { headers: { 'X-Kiosk-Session': sessionId } },
+    { headers: { 'X-Kiosk-Session': sessionId }, signal: options?.signal },
   );
   if (!res.ok) await parseError(res);
   const blob = await res.blob();
