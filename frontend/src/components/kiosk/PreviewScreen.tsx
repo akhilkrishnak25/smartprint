@@ -42,6 +42,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
   const [zoom, setZoom] = useState(1);
   const [busy, setBusy] = useState(false);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
+  const previewUrlsRef = React.useRef<Record<string, string>>({});
   const [finalPdfUrl, setFinalPdfUrl] = useState<string | null>(null);
   const [confirmRemovePageId, setConfirmRemovePageId] = useState<number | null>(null);
   const [cvState, setCvState] = useState<CvJobState | null>(null);
@@ -71,28 +72,53 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, job.id]);
 
-  // Load page previews immediately (never re-fetch all pages when studio edits active page)
+  // Revoke all remaining blob URLs ONLY on unmount or job change
+  useEffect(() => {
+    return () => {
+      Object.values(previewUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+      previewUrlsRef.current = {};
+      setPreviewUrls({});
+    };
+  }, [sessionId, job.id]);
+
+  // Helper to safely set a key and revoke ONLY its replaced previous URL
+  const commitPreviewMap = (updates: Record<string, string>) => {
+    const next = { ...previewUrlsRef.current };
+    for (const [k, url] of Object.entries(updates)) {
+      const old = next[k];
+      if (old && old !== url) {
+        URL.revokeObjectURL(old);
+      }
+      next[k] = url;
+    }
+    previewUrlsRef.current = next;
+    setPreviewUrls(next);
+  };
+
+  // Load page previews immediately; never revoke cached 'original' URLs when switching to 'adjusted'
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
-    const created: string[] = [];
 
     async function loadImages() {
-      const nextMap: Record<string, string> = {};
       const activeId = orderedPages[Math.min(activeIndex, Math.max(0, orderedPages.length - 1))]?.id;
       const prioritized = [
         ...orderedPages.filter((p) => p.id === activeId),
         ...orderedPages.filter((p) => p.id !== activeId),
       ];
+      // Skip pages already cached for 'original' (original never mutates)
       const tasks: Array<{ pageId: number; v: 'adjusted' | 'original' }> = [];
       for (const page of prioritized) {
+        if (version === 'original' && previewUrlsRef.current[`${page.id}_original`]) continue;
         tasks.push({ pageId: page.id, v: version });
       }
+      if (tasks.length === 0) return;
 
       const BATCH_SIZE = 4;
       for (let i = 0; i < tasks.length; i += BATCH_SIZE) {
         if (cancelled) return;
         const batch = tasks.slice(i, i + BATCH_SIZE);
+        const batchMap: Record<string, string> = {};
         await Promise.all(
           batch.map(async ({ pageId, v }) => {
             try {
@@ -101,20 +127,15 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
                 URL.revokeObjectURL(url);
                 return;
               }
-              created.push(url);
-              nextMap[`${pageId}_${v}`] = url;
+              batchMap[`${pageId}_${v}`] = url;
             } catch {
               // ignore aborted/transient failure
             }
           }),
         );
-        if (!cancelled && i === 0) {
-          setPreviewUrls((prev) => ({ ...prev, ...nextMap }));
+        if (!cancelled && Object.keys(batchMap).length > 0) {
+          commitPreviewMap(batchMap);
         }
-      }
-
-      if (!cancelled) {
-        setPreviewUrls((prev) => ({ ...prev, ...nextMap }));
       }
     }
 
@@ -122,7 +143,6 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
     return () => {
       cancelled = true;
       controller.abort();
-      created.forEach((u) => URL.revokeObjectURL(u));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, job.id, version, job.pages.length]);
@@ -140,11 +160,7 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
           URL.revokeObjectURL(url);
           return;
         }
-        setPreviewUrls((prev) => {
-          const old = prev[`${pageId}_adjusted`];
-          if (old && old !== url) URL.revokeObjectURL(old);
-          return { ...prev, [`${pageId}_adjusted`]: url };
-        });
+        commitPreviewMap({ [`${pageId}_adjusted`]: url });
       })
       .catch(() => null);
 

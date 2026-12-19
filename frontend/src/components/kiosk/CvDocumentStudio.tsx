@@ -141,12 +141,21 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
   const [finalPdfUrl, setFinalPdfUrl] = useState<string | null>(null);
   const [previewZoom, setPreviewZoom] = useState(1.0);
 
-  // Preview blob URLs
-  const [rawUrl, setRawUrl] = useState<string | null>(null);
+  // Preview blob URLs & ownership refs (never revoke active URLs before replacement arrives)
+  const [fetchedRawUrl, setFetchedRawUrl] = useState<string | null>(null);
   const [edgesUrl, setEdgesUrl] = useState<string | null>(null);
-  const [processedUrl, setProcessedUrl] = useState<string | null>(null);
+  const [fetchedProcessedUrl, setFetchedProcessedUrl] = useState<string | null>(null);
   const [opencvUrl, setOpencvUrl] = useState<string | null>(null);
   const [docresUrl, setDocresUrl] = useState<string | null>(null);
+  const [compareView, setCompareView] = useState<'processed' | 'split'>('processed');
+  const [assetRetry, setAssetRetry] = useState(0);
+
+  const ownedRawRef = useRef<string | null>(null);
+  const ownedProcessedRef = useRef<string | null>(null);
+  const ownedEdgesRef = useRef<string | null>(null);
+
+  const rawUrl = activeOriginalUrl || fetchedRawUrl;
+  const processedUrl = activeCvPage?.differs_from_original ? (fetchedProcessedUrl || rawUrl) : rawUrl;
 
   useEffect(() => {
     fetchDocResStatus().then(setDocresCaps).catch(() => null);
@@ -199,47 +208,43 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
     return () => {
       processAbortRef.current?.abort();
       if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
+      if (ownedRawRef.current) URL.revokeObjectURL(ownedRawRef.current);
+      if (ownedProcessedRef.current) URL.revokeObjectURL(ownedProcessedRef.current);
+      if (ownedEdgesRef.current) URL.revokeObjectURL(ownedEdgesRef.current);
     };
   }, []);
 
-  // Load/reuse untouched original preview ONCE per page (never re-fetch on cvRevision)
+  // Load untouched original preview ONCE per page if not already provided by PreviewScreen
   useEffect(() => {
-    if (!activePageId) return;
-    if (activeOriginalUrl) {
-      setRawUrl(activeOriginalUrl);
-      return;
-    }
+    if (!activePageId || activeOriginalUrl) return;
     const controller = new AbortController();
     let cancelled = false;
-    let created: string | null = null;
     fetchCvPageImageBlobUrl(sessionId, job.id, activePageId, 'raw', { signal: controller.signal })
       .then((u) => {
         if (cancelled) {
           URL.revokeObjectURL(u);
           return;
         }
-        created = u;
-        setRawUrl(u);
+        if (ownedRawRef.current && ownedRawRef.current !== u) {
+          URL.revokeObjectURL(ownedRawRef.current);
+        }
+        ownedRawRef.current = u;
+        setFetchedRawUrl(u);
       })
       .catch(() => null);
     return () => {
       cancelled = true;
       controller.abort();
-      if (created) URL.revokeObjectURL(created);
     };
-  }, [sessionId, job.id, activePageId, activeOriginalUrl]);
+  }, [sessionId, job.id, activePageId, activeOriginalUrl, assetRetry]);
 
-  // Load processed preview ONLY when the page differs from original; otherwise reuse rawUrl
+  // Load processed preview ONLY when the page differs from original; keep previous until new arrives
   useEffect(() => {
     if (!activePageId || !cvReady) return;
-    const useProcessed = Boolean(activeCvPage?.differs_from_original);
-    if (!useProcessed) {
-      setProcessedUrl(rawUrl);
-      return;
-    }
+    if (!activeCvPage?.differs_from_original) return;
+
     const controller = new AbortController();
     let cancelled = false;
-    let created: string | null = null;
     const targetKind =
       activeCvPage?.selected_output === 'docres'
         ? 'docres'
@@ -253,37 +258,42 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
           URL.revokeObjectURL(pUrl);
           return;
         }
-        created = pUrl;
-        setProcessedUrl(pUrl);
+        if (ownedProcessedRef.current && ownedProcessedRef.current !== pUrl) {
+          URL.revokeObjectURL(ownedProcessedRef.current);
+        }
+        ownedProcessedRef.current = pUrl;
+        setFetchedProcessedUrl(pUrl);
       })
       .catch(() => null);
 
     return () => {
       cancelled = true;
       controller.abort();
-      if (created) URL.revokeObjectURL(created);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, job.id, activePageId, cvReady, cvRevision, rawUrl]);
+  }, [sessionId, job.id, activePageId, cvReady, cvRevision, assetRetry]);
 
   // Lazy load Canny edges overlay when toggled on
   useEffect(() => {
     if (!showEdgesOverlay || !activePageId || !cvReady) return;
+    const controller = new AbortController();
     let cancelled = false;
-    let created: string | null = null;
-    fetchCvPageImageBlobUrl(sessionId, job.id, activePageId, 'edges')
+    fetchCvPageImageBlobUrl(sessionId, job.id, activePageId, 'edges', { signal: controller.signal })
       .then((u) => {
         if (cancelled) {
           URL.revokeObjectURL(u);
           return;
         }
-        created = u;
+        if (ownedEdgesRef.current && ownedEdgesRef.current !== u) {
+          URL.revokeObjectURL(ownedEdgesRef.current);
+        }
+        ownedEdgesRef.current = u;
         setEdgesUrl(u);
       })
       .catch(() => null);
     return () => {
       cancelled = true;
-      if (created) URL.revokeObjectURL(created);
+      controller.abort();
     };
   }, [showEdgesOverlay, sessionId, job.id, activePageId, cvReady, cvRevision]);
 
@@ -1061,7 +1071,8 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                         <img
                           src={showEdgesOverlay && edgesUrl ? edgesUrl : rawUrl}
                           alt="Original document"
-                          className="max-h-[340px] w-auto object-contain pointer-events-none"
+                          onError={() => setAssetRetry((n) => n + 1)}
+                          className="max-h-[360px] w-auto max-w-full object-contain pointer-events-none"
                         />
                         {(edgeDetectionOn || manualCropOn || autoCropOn) && (
                           <svg
@@ -1116,13 +1127,35 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                   )}
                 </div>
 
-                {/* Right: Processed Document & Interactive Before/After Slider */}
+                {/* Right: Processed Document & Optional Before/After Comparison */}
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-bold uppercase tracking-wider text-slate-600">
-                      Processed Preview (Before / After)
+                      Processed Preview
                     </span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
+                      {activeCvPage?.differs_from_original && (
+                        <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-bold">
+                          <button
+                            type="button"
+                            onClick={() => setCompareView('processed')}
+                            className={`rounded-md px-2 py-0.5 transition ${
+                              compareView === 'processed' ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600'
+                            }`}
+                          >
+                            Processed
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCompareView('split')}
+                            className={`rounded-md px-2 py-0.5 transition ${
+                              compareView === 'split' ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600'
+                            }`}
+                          >
+                            Before / After
+                          </button>
+                        </div>
+                      )}
                       <Button
                         size="sm"
                         variant="outline"
@@ -1141,24 +1174,28 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex min-h-[260px] items-center justify-center overflow-auto rounded-xl border border-slate-200 bg-slate-100 p-3">
+                  <div className="flex min-h-[280px] items-center justify-center overflow-auto rounded-xl border border-slate-200 bg-slate-100 p-3">
                     {rawUrl && processedUrl ? (
-                      activeCvPage?.differs_from_original ? (
-                        <div className="relative inline-block overflow-hidden rounded-lg border border-slate-300 bg-white shadow-sm">
+                      activeCvPage?.differs_from_original && compareView === 'split' ? (
+                        <div className="relative flex h-[340px] w-full items-center justify-center overflow-hidden rounded-lg border border-slate-300 bg-white shadow-sm">
                           <img
                             src={rawUrl}
                             alt="Original document"
-                            className="max-h-[340px] w-auto object-contain"
+                            onError={() => setAssetRetry((n) => n + 1)}
+                            className="h-full w-full object-contain"
                             style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center' }}
                           />
-                          <div className="absolute inset-y-0 left-0 overflow-hidden" style={{ width: `${compareSlider}%` }}>
-                            <img
-                              src={processedUrl}
-                              alt="Processed document"
-                              className="h-full max-h-[340px] max-w-none object-contain"
-                              style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center' }}
-                            />
-                          </div>
+                          <img
+                            src={processedUrl}
+                            alt="Processed document"
+                            onError={() => setAssetRetry((n) => n + 1)}
+                            className="pointer-events-none absolute inset-0 h-full w-full object-contain bg-white"
+                            style={{
+                              clipPath: `inset(0 ${100 - compareSlider}% 0 0)`,
+                              transform: `scale(${previewZoom})`,
+                              transformOrigin: 'center center',
+                            }}
+                          />
                           <div className="pointer-events-none absolute inset-y-0 w-0.5 bg-blue-600 shadow" style={{ left: `${compareSlider}%` }} />
                           <span className="pointer-events-none absolute left-2 top-2 rounded bg-blue-600/90 px-2 py-0.5 text-[10px] font-bold text-white">
                             Processed
@@ -1168,19 +1205,27 @@ export const CvDocumentStudio: React.FC<CvDocumentStudioProps> = ({
                           </span>
                         </div>
                       ) : (
-                        <img
-                          src={processedUrl}
-                          alt="Untouched preview"
-                          className="max-h-[340px] w-auto rounded-lg border border-slate-300 bg-white shadow-xs object-contain"
-                          style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center' }}
-                        />
+                        <div className="relative inline-flex items-center justify-center">
+                          <img
+                            src={processedUrl}
+                            alt={activeCvPage?.differs_from_original ? 'Processed document' : 'Original document'}
+                            onError={() => setAssetRetry((n) => n + 1)}
+                            className="max-h-[360px] w-auto max-w-full rounded-lg border border-slate-300 bg-white shadow-xs object-contain"
+                            style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center' }}
+                          />
+                          {activeCvPage?.differs_from_original && (
+                            <span className="pointer-events-none absolute left-2 top-2 rounded bg-blue-600/90 px-2 py-0.5 text-[10px] font-bold text-white shadow-xs">
+                              Processed Result
+                            </span>
+                          )}
+                        </div>
                       )
                     ) : (
                       <p className="text-xs text-slate-500">Preparing preview...</p>
                     )}
                   </div>
 
-                  {activeCvPage?.differs_from_original && (
+                  {activeCvPage?.differs_from_original && compareView === 'split' && (
                     <div className="flex items-center justify-end gap-2 text-xs">
                       <span className="text-slate-500">Before / After Split: {compareSlider}%</span>
                       <input
